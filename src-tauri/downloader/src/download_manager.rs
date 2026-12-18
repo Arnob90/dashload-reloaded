@@ -402,9 +402,13 @@ impl DownloadManager {
         let _ = item.verify_result_sender.send(VerificationState::Verifying);
 
         let filepath = item.filepath.clone();
+        let filepath_clone = filepath.clone();
         let verified = tokio::task::spawn_blocking(move || verifier.verify_with_hash(&filepath))
             .await
-            .map_err(|e| ManagerError::OperationFailed(format!("Verification task panicked: {}", e)))?;
+            .map_err(|e| ManagerError::OperationFailed(format!(
+                "Verification task panicked for {}: {}",
+                filepath_clone.display(), e
+            )))?;
 
         match verified {
             Ok(true) => {
@@ -413,16 +417,14 @@ impl DownloadManager {
             }
             Ok(false) => unreachable!("verify_with_hash returns Err on mismatch"),
             Err(VerifyError::HashMismatch { expected, actual }) => {
-                let expected_clone = expected.clone();
-                let actual_clone = actual.clone();
-                let err = DownloadRunError::VerifyError { expected, actual };
+                let err = DownloadRunError::VerifyError { expected: expected.clone(), actual: actual.clone() };
                 let details = FailureDetails::new(err.clone());
                 let _ = item
                     .verify_result_sender
                     .send(VerificationState::VerifyFailed(details));
                 Err(ManagerError::OperationFailed(format!(
                     "Verification failed: expected {}, got {}",
-                    expected_clone, actual_clone
+                    expected, actual
                 )))
             }
             Err(VerifyError::IOError(io)) => {

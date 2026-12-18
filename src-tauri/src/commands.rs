@@ -7,6 +7,7 @@ use downloader::get_download_info::{get_download_info, DownloadInfo, DownloadInf
 use downloader::request_headers::RequestHeaders;
 use downloader::serialization_error::DataSerializationError;
 use downloader::verifier::VerifierMaybe;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tauri::ipc::Invoke;
@@ -152,13 +153,19 @@ async fn stop_download(state: State<'_, AppState>, id: &str) -> Result<(), ApiEr
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyDownloadRequest {
+    id: String,
+    verifier: VerifierMaybe,
+}
+
 #[tauri::command]
 async fn verify_download(
     state: State<'_, AppState>,
-    id: &str,
-    verifier: VerifierMaybe,
+    request: VerifyDownloadRequest,
 ) -> Result<(), ApiError<ManagerError>> {
-    state.download_manager.verify_download(id, verifier).await?;
+    state.download_manager.verify_download(&request.id, request.verifier).await?;
     Ok(())
 }
 
