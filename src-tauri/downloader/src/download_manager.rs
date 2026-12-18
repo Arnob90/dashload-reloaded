@@ -12,6 +12,7 @@ use crate::segmented_verifier::SegmentVerificationError;
 use crate::segmented_verifier::verify_segmented;
 use crate::serialization_error::DataSerializationError;
 use crate::verifier::{VerifierMaybe, VerifyError};
+use atomic_time::{AtomicDuration, Ordering};
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -19,7 +20,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use atomic_time::{AtomicDuration, Ordering};
 use thiserror::Error;
 use tokio::fs;
 use uuid::Uuid;
@@ -79,9 +79,7 @@ impl DownloadManager {
     pub fn new(client: reqwest::Client, poll_every_ms: u64) -> Self {
         Self {
             download_items: DashMap::new(),
-            poll_every: Arc::new(AtomicDuration::from(Duration::from_millis(
-                poll_every_ms,
-            ))),
+            poll_every: Arc::new(AtomicDuration::from(Duration::from_millis(poll_every_ms))),
             client,
             runner_handles: DashMap::new(),
             op_locks: DashMap::new(),
@@ -117,13 +115,10 @@ impl DownloadManager {
                 DownloadState::Retrying { .. } => DownloadState::Paused,
                 other => other,
             };
-            let item = DownloadItem::create_from_data(
-                client.clone(),
-                data,
-                manager.poll_every.clone(),
-            )
-            .await
-            .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+            let item =
+                DownloadItem::create_from_data(client.clone(), data, manager.poll_every.clone())
+                    .await
+                    .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
             manager.download_items.insert(id.clone(), item.clone());
             let handle = tokio::spawn(async move {
                 let _ = item.start().await;
@@ -221,13 +216,10 @@ impl DownloadManager {
             )
             .await?;
         // 2. Construct the DownloadItem
-        let item = DownloadItem::create_from_data(
-            self.client.clone(),
-            data,
-            self.poll_every.clone(),
-        )
-        .await
-        .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+        let item =
+            DownloadItem::create_from_data(self.client.clone(), data, self.poll_every.clone())
+                .await
+                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
 
         self.download_items.insert(id.clone(), item.clone());
 
@@ -244,6 +236,7 @@ impl DownloadManager {
 
     /// Resumes a paused download from its saved state.
     pub async fn resume(&self, id: &str) -> Result<(), ManagerError> {
+        eprintln!("Resuming download with ID: {}", id);
         let lock = self.op_lock(id);
         let _op_guard = lock.lock().await;
         let mut item_data = {
@@ -259,6 +252,7 @@ impl DownloadManager {
         if !matches!(item_data.state, DownloadState::Paused) {
             return Err(ManagerError::ResumeError(item_data.state));
         }
+        eprintln!("I am here 1");
         // Ensure the previous runner has finished before starting a new one.
         if let Some((_, old_handle)) = self.runner_handles.remove(id) {
             let _ = old_handle.await;
@@ -266,17 +260,16 @@ impl DownloadManager {
         item_data.state = DownloadState::Running {
             download_speed: 0.0,
         };
-        let new_item = DownloadItem::create_from_data(
-            self.client.clone(),
-            item_data,
-            self.poll_every.clone(),
-        )
-        .await
-        .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
+        eprintln!("I am here 2");
+        let new_item =
+            DownloadItem::create_from_data(self.client.clone(), item_data, self.poll_every.clone())
+                .await
+                .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
         let item_clone = new_item.clone();
         let handle = tokio::spawn(async move {
             let _ = item_clone.start().await;
         });
+        eprintln!("I am here 3");
         self.runner_handles.insert(id.to_string(), handle);
         self.download_items.insert(id.to_string(), new_item);
         Ok(())
@@ -405,10 +398,13 @@ impl DownloadManager {
         let filepath_clone = filepath.clone();
         let verified = tokio::task::spawn_blocking(move || verifier.verify_with_hash(&filepath))
             .await
-            .map_err(|e| ManagerError::OperationFailed(format!(
-                "Verification task panicked for {}: {}",
-                filepath_clone.display(), e
-            )))?;
+            .map_err(|e| {
+                ManagerError::OperationFailed(format!(
+                    "Verification task panicked for {}: {}",
+                    filepath_clone.display(),
+                    e
+                ))
+            })?;
 
         match verified {
             Ok(true) => {
@@ -417,7 +413,10 @@ impl DownloadManager {
             }
             Ok(false) => unreachable!("verify_with_hash returns Err on mismatch"),
             Err(VerifyError::HashMismatch { expected, actual }) => {
-                let err = DownloadRunError::VerifyError { expected: expected.clone(), actual: actual.clone() };
+                let err = DownloadRunError::VerifyError {
+                    expected: expected.clone(),
+                    actual: actual.clone(),
+                };
                 let details = FailureDetails::new(err.clone());
                 let _ = item
                     .verify_result_sender

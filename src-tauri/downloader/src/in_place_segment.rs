@@ -656,9 +656,8 @@ impl InPlaceSegment {
                     completed: false,
                 })
             }
-            Err(
-                DownloadRunError::NetworkError { .. } | DownloadRunError::TimeoutError { .. },
-            ) if attempts < self.retry_scheme.max_attempts =>
+            Err(DownloadRunError::NetworkError { .. } | DownloadRunError::TimeoutError { .. })
+                if attempts < self.retry_scheme.max_attempts =>
             {
                 Ok(DownloadingState::Retry {
                     downloaded: current_downloaded,
@@ -681,7 +680,32 @@ impl InPlaceSegment {
             .retry_internal(attempts, session.total_size, downloaded)
             .await;
         session.file.flush().await?;
-        tokio::time::sleep(delay).await;
+        let mut cmd_rx = self.command_reciever.clone();
+        tokio::select! {
+            biased;
+            _ = cmd_rx.changed() => {
+                match *cmd_rx.borrow() {
+                    SegmentCommand::Pause => {
+                        let _ = self.sender.send(DownloadStatus {
+                            total: session.total_size,
+                            downloaded,
+                            state: DownloadState::Paused,
+                        });
+                        return Ok(DownloadingState::Finish { downloaded, completed: false });
+                    }
+                    SegmentCommand::Stop => {
+                        let _ = self.sender.send(DownloadStatus {
+                            total: session.total_size,
+                            downloaded,
+                            state: DownloadState::Stopped,
+                        });
+                        return Ok(DownloadingState::Finish { downloaded, completed: false });
+                    }
+                    SegmentCommand::Nothing => {}
+                }
+            }
+            _ = tokio::time::sleep(delay) => {}
+        }
         Ok(DownloadingState::Connect {
             downloaded,
             attempts,

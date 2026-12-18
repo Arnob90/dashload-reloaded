@@ -138,10 +138,13 @@ impl DownloadItem {
         }
         tokio::select! {
             results = try_join_all(futures) => {
-            if *self.segment_command_sender.borrow() == SegmentCommand::Stop {
-                //TODO: Warn user if file deletion fails
-                let _ = tokio::fs::remove_file(&self.filepath).await;
-            }
+                if *self.segment_command_sender.borrow() == SegmentCommand::Stop {
+                    //TODO: Warn user if file deletion fails
+                    let _ = tokio::fs::remove_file(&self.filepath).await;
+                }
+                if *self.segment_command_sender.borrow() == SegmentCommand::Pause {
+                    return Ok(());
+                }
                 results?;
             }
             _ = self.increment_elapsed_task() => {
