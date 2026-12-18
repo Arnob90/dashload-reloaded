@@ -1,21 +1,42 @@
 import { invoke } from "@tauri-apps/api/core"
 import z from "zod"
-import { DownloadDataMap, DownloadDataMapSchema, DownloadInfo, DownloadInfoSchema, DownloadStatusMapSchema, DownloadStatusMap, ManagerApiErrorSchema, DownloadInfoGetApiErrorSchema, VerifierMaybe, DEFAULT_REQUEST_HEADERS, ConfigSchema, Config, DataSerializationApiErrorSchema, DownloadStatusSchema } from "./typesOfBackend"
-import type { DownloadStatus } from "./typesOfBackend"
-export async function addDownload(
-    url: string,
-    filepath: string,
-    numberOfSegments: number,
-    verifier: VerifierMaybe,
-    requestHeaders?: typeof DEFAULT_REQUEST_HEADERS
-): Promise<string> {
+import {
+    DownloadDataMap,
+    DownloadDataMapSchema,
+    DownloadInfo,
+    DownloadInfoSchema,
+    DownloadStatusMapSchema,
+    DownloadStatusMap,
+    DownloadStatusSchema,
+    DownloadStatus,
+    ManagerApiErrorSchema,
+    DownloadInfoGetApiErrorSchema,
+    RequestHeaders,
+    DataSerializationApiErrorSchema,
+    DownloadOptions,
+    DownloadOptionsSchema,
+    Config,
+    ConfigSchema,
+} from "./typesOfBackend"
+
+/**
+ * Gets the current config directly from the backend via getConfigFile().
+ */
+async function getCurrentConfig(): Promise<Config> {
+    const { fetchConfigFile } = await import("./defaults");
+    return await fetchConfigFile();
+}
+
+export async function setConfigFile(config: Config): Promise<void> {
+    const parsed = await ConfigSchema.parseAsync(config);
+    await invoke("set_config_file", { config: parsed });
+}
+
+export async function addDownload(opts: DownloadOptions): Promise<string> {
     try {
+        const parsed = await DownloadOptionsSchema.parseAsync(opts)
         const idMaybe = await invoke("add_download", {
-            url: url,
-            filepath: filepath,
-            numberOfSegments: numberOfSegments,
-            verifier: verifier,
-            requestHeaders: requestHeaders ?? DEFAULT_REQUEST_HEADERS
+            opts: parsed,
         })
         const id = await z.string().parseAsync(idMaybe)
         return id
@@ -42,10 +63,17 @@ export async function getStatus(): Promise<DownloadStatusMap> {
     }
 }
 
-export async function getDownloadMetadata(url: string): Promise<DownloadInfo> {
+export async function getDownloadMetadata(url: string, requestHeaders?: RequestHeaders): Promise<DownloadInfo> {
     try {
+        // Get current config if no headers provided
+        let headers = requestHeaders;
+        if (!headers) {
+            const config = await getCurrentConfig();
+            headers = config.request_headers;
+        }
         const infoMaybe = await invoke("get_download_metadata", {
-            url: url
+            url: url,
+            requestHeaders: headers
         })
         const info = await DownloadInfoSchema.parseAsync(infoMaybe)
         return info
@@ -80,6 +108,18 @@ export async function resume(id: string): Promise<void> {
         throw ManagerApiErrorSchema.parse(err)
     }
 }
+
+export async function retryDownload(id: string): Promise<string> {
+    try {
+        const idMaybe = await invoke("retry_download", {
+            id: id,
+        })
+        return await z.string().parseAsync(idMaybe)
+    }
+    catch (err) {
+        throw ManagerApiErrorSchema.parse(err)
+    }
+}
 export async function getData(): Promise<DownloadDataMap> {
     try {
         const res = await invoke("get_data")
@@ -103,16 +143,6 @@ export async function getItemStatus(id: string): Promise<DownloadStatus> {
     }
 }
 
-export async function getConfigFile(): Promise<Config> {
-    try {
-        const res = await invoke("get_config_file")
-        return await ConfigSchema.parseAsync(res)
-    }
-    catch (err) {
-        throw ManagerApiErrorSchema.parse(err)
-    }
-}
-
 export async function saveSession(): Promise<void> {
     try {
         await invoke("save_session")
@@ -122,11 +152,25 @@ export async function saveSession(): Promise<void> {
     }
 }
 
-// Legacy function for backward compatibility (not used by the UI)
-export async function getFilenameFromPath(filepath: string): Promise<string | null> {
-    const returned = await invoke("get_filename_from_path", {
-        filepath: filepath
-    })
-    const parsed = await z.string().nullable().parseAsync(returned)
-    return parsed
+export async function deleteDownload(id: string): Promise<void> {
+    try {
+        await invoke("delete_download", {
+            id: id,
+        })
+    }
+    catch (err) {
+        throw ManagerApiErrorSchema.parse(err)
+    }
+}
+
+export async function stopDownload(id: string): Promise<void> {
+    try {
+        await invoke("stop_download", {
+            id: id,
+        })
+    }
+    catch (err) {
+        throw ManagerApiErrorSchema.parse(err)
+    }
+
 }

@@ -1,11 +1,14 @@
-use downloader::download_manager::DownloadManager;
-use downloader::download_status::DownloadState;
-use downloader::request_headers::RequestHeaders;
-use downloader::verifier::{HashAlgo, VerifierMaybe};
+use dashload_downloader::download_manager::DownloadManager;
+use dashload_downloader::download_options::DownloadOptions;
+use dashload_downloader::download_status::DownloadState;
+use dashload_downloader::request_headers::RequestHeaders;
+use dashload_downloader::retry_scheme::RetryScheme;
+use dashload_downloader::verifier::{HashAlgo, VerifierMaybe};
 use log::info;
 use std::time::Duration;
 
 #[test_log::test(tokio::test)]
+#[ignore = "Live Network Test"]
 async fn test_alpine_download_and_verify_sha256() {
     let download_url = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.24.1-x86_64.tar.gz";
     let sha256_url = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.24.1-x86_64.tar.gz.sha256";
@@ -55,11 +58,11 @@ async fn test_alpine_download_and_verify_sha256() {
     // 4. Add download with 4 segments, verifier, and custom headers
     let id = download_manager
         .add_download(
-            download_url.to_string(),
-            target_path.clone(),
-            4,
-            verifier,
-            request_headers, // 👈 Passed request headers here
+            DownloadOptions::new(download_url.to_string(), target_path.clone())
+                .with_segments(4)
+                .with_verifier(verifier)
+                .with_headers(request_headers) // 👈 Passed request headers here
+                .with_retry(RetryScheme::default()),
         )
         .await
         .expect("Failed to add download");

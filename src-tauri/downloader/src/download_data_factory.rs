@@ -3,17 +3,21 @@ use crate::download_status::DownloadState;
 use crate::in_place_segment::{InPlaceSegmentData, SegmentInfo};
 use crate::misc::clamp;
 use crate::request_headers::RequestHeaders;
+use crate::retry_scheme::RetryScheme;
 use crate::serialization_error::DataSerializationError;
 use crate::verifier::VerifierMaybe;
+use reqwest::header::HeaderMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
+
 #[derive(Debug, PartialEq, Eq)]
 struct Interval {
     pub start: u64,
     pub end: u64,
 }
 
+/// Divides a file of given `size` into `num_segments` equal byte ranges.
 fn divide_into_segments(size: u64, num_segments: u64) -> Vec<Interval> {
     if size == 0 {
         panic!("Size must be greater than 0 to divide into segments.");
@@ -32,16 +36,29 @@ fn divide_into_segments(size: u64, num_segments: u64) -> Vec<Interval> {
     }
     intervals
 }
+
+/// Factory for constructing `DownloadData` instances for both segmented and normal downloads,
+/// plus deserialization from session files.
 pub struct DownloadDataFactory;
+
 impl DownloadDataFactory {
-    /// Creates DownloadData for a new segmented download
+    /// Creates `DownloadData` for a new segmented (multi-chunk) download.
+    ///
+    /// # Arguments
+    /// * `url` - The source download URL.
+    /// * `filepath` - Local destination file path.
+    /// * `filesize` - Total file size in bytes (required for segmentation).
+    /// * `num_segments` - Number of concurrent segments to split the file into.
+    /// * `verifier` - Optional checksum verifier for integrity.
+    /// * `request_headers` - HTTP headers for the download requests.
     pub fn new_segmented(
         url: String,
         filepath: PathBuf,
         filesize: u64,
         num_segments: u64,
         verifier: VerifierMaybe,
-        request_headers: RequestHeaders,
+        request_headers: HeaderMap,
+        retry_scheme: RetryScheme,
     ) -> DownloadData {
         let segments = divide_into_segments(filesize, num_segments)
             .iter()
@@ -53,7 +70,7 @@ impl DownloadDataFactory {
                     end: i.end,
                 }),
                 last_downloaded: 0,
-                headers: request_headers.clone(),
+                headers: RequestHeaders::from_header_map(&request_headers),
             })
             .collect();
         DownloadData {
@@ -65,15 +82,18 @@ impl DownloadDataFactory {
                 download_speed: 0.0,
             },
             verifier,
+            retry_scheme,
+            elapsed_ms: 0,
         }
     }
 
-    /// Creates DownloadData for a normal (single-stream / unknown size) download
+    /// Creates `DownloadData` for a normal (single-stream / unknown size) download.
     pub fn new_normal(
         url: String,
         filepath: PathBuf,
         verifier: VerifierMaybe,
         request_headers: RequestHeaders,
+        retry_scheme: RetryScheme,
     ) -> DownloadData {
         DownloadData {
             url: url.clone(),
@@ -90,8 +110,12 @@ impl DownloadDataFactory {
                 download_speed: 0.0,
             },
             verifier,
+            retry_scheme,
+            elapsed_ms: 0,
         }
     }
+
+    /// Deserializes a session file (JSON) into a map of download IDs to `DownloadData`.
     pub async fn deserialize_datas(
         json_path: &Path,
     ) -> Result<HashMap<String, DownloadData>, DataSerializationError> {
@@ -102,13 +126,82 @@ impl DownloadDataFactory {
 }
 
 #[cfg(test)]
+mod deserialize_tests {
+    use super::*;
+
+    fn sample_data() -> DownloadData {
+        DownloadDataFactory::new_normal(
+            "https://example.com/file.bin".to_string(),
+            PathBuf::from("/tmp/file.bin"),
+            VerifierMaybe::none(),
+            RequestHeaders::default(),
+            RetryScheme::default(),
+        )
+    }
+
+    /// Valid session file round-trips to one entry with equal data.
+    #[tokio::test]
+    async fn deserialize_valid_session_file() {
+        let data = sample_data();
+        let mut map = HashMap::new();
+        map.insert("dl-1".to_string(), data.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let json = serde_json::to_string(&map).unwrap();
+        fs::write(&path, json).await.unwrap();
+
+        let result = DownloadDataFactory::deserialize_datas(&path).await.unwrap();
+        assert_eq!(result.len(), 1);
+        let got = result.get("dl-1").unwrap();
+        assert_eq!(got.url, data.url);
+        assert_eq!(got.filepath, data.filepath);
+        assert_eq!(got.length, data.length);
+        assert_eq!(got.state, data.state);
+        assert_eq!(got.segments.len(), data.segments.len());
+        assert_eq!(got.verifier.is_some(), data.verifier.is_some());
+        assert_eq!(
+            got.retry_scheme.max_attempts,
+            data.retry_scheme.max_attempts
+        );
+    }
+
+    /// Invalid JSON -> DeserializationError.
+    #[tokio::test]
+    async fn deserialize_invalid_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.json");
+        fs::write(&path, "{ this is not json }").await.unwrap();
+
+        let err = DownloadDataFactory::deserialize_datas(&path)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DataSerializationError::DeserializationError(_)
+        ));
+    }
+
+    /// Missing file -> IoError.
+    #[tokio::test]
+    async fn deserialize_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.json");
+        let err = DownloadDataFactory::deserialize_datas(&path)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DataSerializationError::IoError(_)));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     // 1. FAILS: Division by zero when size is 0.
     // num_segments.max(1).min(0) evaluates to 0, causing `0 / 0` to panic.
     #[test]
-    #[should_panic(expected = "attempt to divide by zero")]
+    #[should_panic(expected = "Size must be greater than 0 to divide into segments")]
     fn test_zero_size_causes_division_by_zero() {
         let _ = divide_into_segments(0, 5);
     }

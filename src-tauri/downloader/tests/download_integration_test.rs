@@ -1,12 +1,14 @@
-use downloader::download_manager::DownloadManager;
-use downloader::download_status::DownloadState;
-use downloader::request_headers::RequestHeaders;
-use downloader::verifier::{HashAlgo, VerifierMaybe};
+use dashload_downloader::download_manager::DownloadManager;
+use dashload_downloader::download_options::DownloadOptions;
+use dashload_downloader::download_status::DownloadState;
+use dashload_downloader::request_headers::RequestHeaders;
+use dashload_downloader::retry_scheme::RetryScheme;
+use dashload_downloader::verifier::{HashAlgo, VerifierMaybe};
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[test_log::test(tokio::test)]
-#[ignore = "Heavy 3GB download, run locally with --ignored"]
+#[ignore = "Live Network Test"]
 async fn test_download() {
     let update_rate_ms: u64 = 400;
     let client = reqwest::Client::new();
@@ -52,11 +54,11 @@ async fn test_download() {
     // 5. Start download with 4 segments, verifier, and request headers
     let id = download_manager
         .add_download(
-            download_link.to_string(),
-            filepath.clone(),
-            4,
-            verifier,
-            request_headers, // 👈 Passed RequestHeaders here
+            DownloadOptions::new(download_link.to_string(), filepath.clone())
+                .with_segments(4)
+                .with_verifier(verifier)
+                .with_headers(request_headers) // 👈 Passed RequestHeaders here
+                .with_retry(RetryScheme::default()),
         )
         .await
         .unwrap();

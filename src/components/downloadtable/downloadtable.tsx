@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { ActionIcon, Table, Text, Menu, Group, Badge, Progress } from "@mantine/core";
+import { ActionIcon, Box, Flex, Group, Badge, Menu, Progress, Table, Text, Tooltip } from "@mantine/core";
 import { bytesToMIB } from "../../code/utils.ts";
 import {
     createColumnHelper,
@@ -16,12 +16,38 @@ import { SelectableItemsTable } from "../selectabletable/selectableItemsTable.ts
 import {
     usePauseDownload,
     useResumeDownload,
+    useDeleteDownload,
+    useRetryDownload,
+    useStopDownload
 } from "../../code/useDownloads.ts";
 import { notifications } from "@mantine/notifications";
-import { ChevronRight, FolderOpen, Pause, Trash, FileArchive, FileCode, File as DefaultFile } from "lucide-react";
+import { ChevronRight, SquareStop, FolderOpen, Pause, Trash, FileArchive, FileCode, File as DefaultFile, RotateCcw, CircleAlert } from "lucide-react";
 import { revealItemInDir, openPath } from "@tauri-apps/plugin-opener"
 import { useTableEntries, TableEntry } from "./tableEntry.ts";
 import { formatTime } from "../../code/utils.ts";
+import { DownloadDetailsPane } from "./downloadDetails.tsx";
+import type { FailureDetails } from "../../code/typesOfBackend.ts";
+
+/** Short, human-readable summary of a FailureDetails payload for tooltips. */
+function summarizeFailureDetails(details: FailureDetails): string {
+    const { error } = details;
+    let summary: string;
+    switch (error.kind) {
+        case "VerifyError":
+            summary = `Checksum mismatch (expected ${error.payload.expected}, got ${error.payload.actual})`;
+            break;
+        case "TimeoutError":
+            summary = `Timed out after ${error.payload.secs}s`;
+            break;
+        case "AlreadyRunning":
+            summary = "Download is already running";
+            break;
+        default:
+            summary = error.payload.message;
+    }
+    const attempts = details.attempts_made > 0 ? ` · ${details.attempts_made} attempt(s) made` : "";
+    return `${summary}${attempts}`;
+}
 
 const features = tableFeatures({
     rowSortingFeature,
@@ -40,13 +66,16 @@ function getFileIcon(filename: string) {
 }
 
 const columnHelper = createColumnHelper<typeof features, TableEntry>();
-
 export function DownloadTable() {
     const entries = useTableEntries();
     const tableData = useMemo(() => entries ?? [], [entries]);
     const [selectedId, setSelectedId] = useState<string | null>(null);
+    const selectedEntry = entries?.find((e) => e.id === selectedId);
     const { mutate: pauseDownload } = usePauseDownload();
     const { mutate: resumeDownload } = useResumeDownload();
+    const { mutate: deleteDownload } = useDeleteDownload();
+    const { mutate: retryDownload } = useRetryDownload();
+    const { mutate: stopDownload } = useStopDownload();
     const [sorting, setSorting] = useState<SortingState>([])
     const handleOpenInFileManager = (path: string) => {
         revealItemInDir(path)
@@ -78,6 +107,50 @@ export function DownloadTable() {
             },
         });
     }, [resumeDownload]);
+
+    const handleRetry = useCallback((id: string) => {
+        retryDownload(id, {
+            onError: (err) => {
+                notifications.show({
+                    title: "Failed to Retry",
+                    message: err.message,
+                    color: "red",
+                });
+            },
+            onSuccess: () => {
+                notifications.show({
+                    title: "Retrying",
+                    message: "The download has been restarted.",
+                    color: "blue",
+                });
+            },
+        });
+    }, [retryDownload]);
+    const handleDelete = useCallback((id: string) => {
+        deleteDownload(id, {
+            onError: (err) => {
+                notifications.show({
+                    title: "Failed to Delete",
+                    message: err.message,
+                    color: "red",
+                });
+            },
+            onSuccess: () => {
+                setSelectedId(null);
+            },
+        });
+    }, [deleteDownload]);
+    const handleStop = useCallback((id: string) => {
+        stopDownload(id, {
+            onError: (err) => {
+                notifications.show({
+                    title: "Failed to Stop",
+                    message: err.message,
+                    color: "red",
+                });
+            }
+        });
+    }, [stopDownload]);
     const columns = useMemo(
         () => columnHelper.columns([
             columnHelper.display({
@@ -116,15 +189,31 @@ export function DownloadTable() {
                         );
                     }
 
+                    if (stateKind === "Failed" || stateKind === "Stopped") {
+                        return (
+                            <ActionIcon
+                                variant="subtle"
+                                color="red"
+                                onClick={(e) => {
+                                    e.stopPropagation(); // Prevents row selection toggle on button click
+                                    handleRetry(info.row.original.id);
+                                }}
+                                onMouseDown={(e) => e.stopPropagation()}
+                            >
+                                <RotateCcw size={18} style={{ pointerEvents: "none" }} />
+                            </ActionIcon>
+                        );
+                    }
+
                     return null;
                 },
             }),
             columnHelper.accessor("filename", {
                 header: "Filename",
                 cell: (info) => (
-                    <Group gap="xs" wrap="nowrap">
+                    <Group gap="xs" wrap="nowrap" style={{ width: "100%", minWidth: 0 }}>
                         {getFileIcon(info.getValue())}
-                        <Text size="sm" fw={500} truncate maw={300}>
+                        <Text size="sm" fw={500} truncate w="100%" style={{ minWidth: 0 }}>
                             {info.getValue()}
                         </Text>
                     </Group>
@@ -132,17 +221,50 @@ export function DownloadTable() {
             }),
             columnHelper.accessor("status", {
                 header: "Status",
-                size: 110,
+                size: 130,
                 cell: (info) => {
-                    const kind = info.getValue().kind
+                    const state = info.getValue();
+                    const kind = state.kind
                     const colorMap: Record<string, string> = {
                         Running: "blue",
                         Completed: "teal",
                         Paused: "yellow",
                         Failed: "red",
-                        Stopped: "gray"
+                        Stopped: "gray",
+                        Verifying: "violet",
+                        Retrying: "orange",
                     }
-                    return <Badge color={colorMap[kind]} variant="light" size="sm">
+                    const color = colorMap[kind] ?? "gray";
+
+                    if (kind === "Retrying") {
+                        const { attempt, max_attempts } = state.payload;
+                        return <Badge color={color} variant="light" size="sm" leftSection={<RotateCcw size={12} />}>
+                            Retrying ({attempt}/{max_attempts})
+                        </Badge>;
+                    }
+
+                    if (kind === "Failed") {
+                        const label = (
+                            <Group gap="xs" wrap="nowrap">
+                                <Badge color={color} variant="light" size="sm" style={{ pointerEvents: "none" }}>
+                                    Failed
+                                </Badge>
+                                <CircleAlert size={14} color="var(--mantine-color-red-6)" style={{ pointerEvents: "none" }} />
+                            </Group>
+                        );
+                        return (
+                            <Tooltip
+                                label={info.row.original.failureDetails ? summarizeFailureDetails(info.row.original.failureDetails) : "Download failed"}
+                                w={300}
+                                multiline
+                                withArrow
+                            >
+                                {label}
+                            </Tooltip>
+                        );
+                    }
+
+                    return <Badge color={color} variant="light" size="sm">
                         {kind}
                     </Badge>
                 },
@@ -192,17 +314,19 @@ export function DownloadTable() {
                     const val = info.getValue();
                     if (val === null) return <Text size="xs" c="dimmed">-</Text>;
                     const pct = Math.round(val * 100);
+                    const kind = info.row.original.status.kind;
+                    const color = kind === "Failed" ? "red" : pct === 100 ? "teal" : "blue";
 
                     return (
                         <Group gap="xs" wrap="nowrap" justify="center" mx="auto" style={{ width: "100%", maxHeight: 220 }}>
                             <Progress
                                 value={pct}
-                                size="md" // 👈 8px thickness instead of 4px
-                                radius="xl" // 👈 Smooth pill corners
-                                color={pct === 100 ? "teal" : "blue"}
-                                striped={pct < 100 && pct > 0}
-                                animated={pct < 100 && pct > 0}
-                                style={{ flex: 1 }} // 👈 Automatically fills the available column space
+                                size="md" // 8px thickness instead of 4px
+                                radius="xl" // Smooth pill corners
+                                color={color}
+                                striped={pct < 100 && pct > 0 && kind !== "Failed"}
+                                animated={pct < 100 && pct > 0 && kind !== "Failed"}
+                                style={{ flex: 1 }} // Automatically fills the available column space
                             />
                             <Text size="xs" fw={600} w={38} ta="right" c={pct === 100 ? "teal" : undefined}>
                                 {pct}%
@@ -213,6 +337,7 @@ export function DownloadTable() {
             }),
             columnHelper.accessor("eta", {
                 header: "ETA",
+                size: 110,
                 cell: (info) => (
                     <Text>
                         {info.getValue() != null ? formatTime(info.getValue()!) : "-"}
@@ -220,7 +345,7 @@ export function DownloadTable() {
                 ),
             }),
         ]),
-        [handlePause, handleResume]
+        [handlePause, handleResume, handleRetry, handleStop]
     );
 
     const tableModel = useTable({
@@ -239,68 +364,82 @@ export function DownloadTable() {
     }
 
     return (
-        <SelectableItemsTable setSelectedId={setSelectedId} verticalSpacing="sm" horizontalSpacing="md" highlightOnHover style={{ tableLayout: "auto" }}>
-            <Table.Thead bg="dark.8">
-                {tableModel.getHeaderGroups().map((headerGroup) => (
-                    <Table.Tr key={headerGroup.id}>
-                        {headerGroup.headers.map((header) => (
-                            <Table.Th key={header.id}>
-                                <Text size="xs" fw={700} c="dimmed" tt="uppercase">
-                                    {header.isPlaceholder
-                                        ? null
-                                        : flexRender(
-                                            header.column.columnDef.header,
-                                            header.getContext()
-                                        )}
-                                </Text>
-                            </Table.Th>
-                        ))}
-                    </Table.Tr>
-                ))}
-            </Table.Thead>
-            <Table.Tbody>
-                {tableModel.getRowModel().rows.map((row) => (
-                    <Menu key={row.id} shadow="md" width={200} withinPortal>
-                        <Menu.ContextMenu>
-                            <Table.Tr
-                                key={row.id}
-                                tabIndex={0}
-                                onClick={() => {
-                                    if (selectedId === row.original.id) {
-                                        setSelectedId(null);
-                                        return;
-                                    }
-                                    setSelectedId(row.original.id);
-                                }}
-                                className={
-                                    row.original.id === selectedId
-                                        ? `${style.selected_row}`
-                                        : `${style.table_row}`
-                                }
-                            >
-                                {row.getAllCells().map((cell) => (
-                                    <Table.Td key={cell.id}>
-                                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                                    </Table.Td>
+        <Flex direction="column" h="100%" flex="1" style={{ overflow: "hidden" }}>
+            {/* 1. Main Table (Takes remaining flex height) */}
+            <Box style={{ flex: 1, overflowY: "auto" }}>
+                <SelectableItemsTable setSelectedId={setSelectedId} verticalSpacing="sm" horizontalSpacing="md" highlightOnHover style={{ tableLayout: "fixed" }} styles={{ table: { fontVariantNumeric: "tabular-nums" } }}>
+                    <Table.Thead className={style.sticky_thead}>
+                        {tableModel.getHeaderGroups().map((headerGroup) => (
+                            <Table.Tr key={headerGroup.id}>
+                                {headerGroup.headers.map((header) => (
+                                    <Table.Th key={header.id} style={{ width: header.column.getSize() }}>
+                                        {header.isPlaceholder
+                                            ? null
+                                            : flexRender(
+                                                header.column.columnDef.header,
+                                                header.getContext()
+                                            )}
+                                    </Table.Th>
                                 ))}
                             </Table.Tr>
-                        </Menu.ContextMenu>
-                        <Menu.Dropdown>
-                            <Menu.Item onClick={() => handleOpenFile(row.original.filepath)}>
-                                Open File
-                            </Menu.Item>
-                            <Menu.Item leftSection={<FolderOpen size={16} />}
-                                onClick={() => handleOpenInFileManager(row.original.filepath)}
-                            >
-                                Open in File Manager
-                            </Menu.Item>
-                            <Menu.Item leftSection={<Trash size={16} />} className={style.delete_menu_item}>
-                                Delete
-                            </Menu.Item>
-                        </Menu.Dropdown>
-                    </Menu>
-                ))}
-            </Table.Tbody>
-        </SelectableItemsTable>
+                        ))}
+                    </Table.Thead>
+                    <Table.Tbody>
+                        {tableModel.getRowModel().rows.map((row) => (
+                            <Menu key={row.id} shadow="md" width={200} withinPortal>
+                                <Menu.ContextMenu>
+                                    <Table.Tr
+                                        key={row.id}
+                                        tabIndex={0}
+                                        onClick={() => {
+                                            if (selectedId === row.original.id) {
+                                                setSelectedId(null);
+                                                return;
+                                            }
+                                            setSelectedId(row.original.id);
+                                        }}
+                                        className={
+                                            row.original.id === selectedId
+                                                ? `${style.selected_row}`
+                                                : `${style.table_row}`
+                                        }
+                                    >
+                                        {row.getAllCells().map((cell) => (
+                                            <Table.Td key={cell.id}>
+                                                {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                                            </Table.Td>
+                                        ))}
+                                    </Table.Tr>
+                                </Menu.ContextMenu>
+                                <Menu.Dropdown>
+                                    {(row.original.status.kind === "Failed" || row.original.status.kind === "Stopped") && (
+                                        <Menu.Item leftSection={<RotateCcw size={16} />} onClick={() => handleRetry(row.original.id)}>
+                                            Retry Download
+                                        </Menu.Item>
+                                    )}
+                                    <Menu.Item onClick={() => handleOpenFile(row.original.filepath)}>
+                                        Open File
+                                    </Menu.Item>
+                                    <Menu.Item leftSection={<FolderOpen size={16} />}
+                                        onClick={() => handleOpenInFileManager(row.original.filepath)}
+                                    >
+                                        Open in File Manager
+                                    </Menu.Item>
+                                    <Menu.Item leftSection={<SquareStop size={16} />} className={style.stop_download_menu_item} onClick={() => handleStop(row.original.id)}>
+                                        Stop Download
+                                    </Menu.Item>
+                                    <Menu.Item leftSection={<Trash size={16} />} className={style.delete_menu_item} onClick={() => handleDelete(row.original.id)}>
+                                        Delete
+                                    </Menu.Item>
+                                </Menu.Dropdown>
+                            </Menu>
+                        ))}
+                    </Table.Tbody>
+                </SelectableItemsTable>
+            </Box>
+
+            {/* 2. FDM-Style Bottom Details Pane */}
+            {selectedEntry && <DownloadDetailsPane entry={selectedEntry} onClose={() => setSelectedId(null)} />}
+        </Flex >
     );
 }
