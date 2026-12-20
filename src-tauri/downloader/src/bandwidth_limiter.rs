@@ -77,4 +77,24 @@ mod tests {
         let elapsed_total = start.elapsed();
         assert!(elapsed_total.as_millis() >= 400); // roughly 500 bytes deficit / 1000 bytes/sec = 0.5s
     }
+
+    #[tokio::test]
+    async fn test_bandwidth_limiter_dynamic_rate_update() {
+        let limiter = BandwidthLimiter::new(500); // 500 bytes/sec
+        limiter.set_rate(5000); // increase to 5KB/s
+        let start = Instant::now();
+        limiter.acquire(1000).await;
+        let elapsed = start.elapsed();
+        // With 5KB/s, 1000 bytes takes 0.2s if bucket starts empty, but initialized full or fast enough
+        assert!(elapsed.as_millis() < 300);
+    }
+
+    #[tokio::test]
+    async fn test_bandwidth_limiter_zero_rate_unlimited() {
+        let limiter = BandwidthLimiter::new(0); // 0 means unlimited
+        let start = Instant::now();
+        limiter.acquire(1_000_000).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_millis() < 20);
+    }
 }
