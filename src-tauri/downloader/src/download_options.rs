@@ -80,6 +80,12 @@ impl DownloadOptions {
         self.retry_scheme = retry_scheme;
         self
     }
+
+    /// Sets the bandwidth limit in bytes per second. `None` means unlimited.
+    pub fn with_bandwidth_limit(mut self, bytes_per_sec: u64) -> Self {
+        self.bandwidth_limit = Some(bytes_per_sec);
+        self
+    }
 }
 
 #[cfg(test)]

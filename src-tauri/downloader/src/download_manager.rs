@@ -149,9 +149,14 @@ impl DownloadManager {
             .await?;
         // 2. Construct the DownloadItem
         let item =
-            DownloadItem::create_from_data(self.client.clone(), data, self.poll_every.clone())
-                .await
-                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+            DownloadItem::create_from_data(
+                self.client.clone(),
+                data,
+                self.poll_every.clone(),
+                self.bandwidth_limiter.clone(),
+            )
+            .await
+            .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
 
         self.download_items.insert(id.clone(), item.clone());
 
@@ -181,9 +186,14 @@ impl DownloadManager {
                 other => other,
             };
             let item =
-                DownloadItem::create_from_data(client.clone(), data, manager.poll_every.clone())
-                    .await
-                    .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+                DownloadItem::create_from_data(
+                    client.clone(),
+                    data,
+                    manager.poll_every.clone(),
+                    None, // reconstructed sessions have no global limiter
+                )
+                .await
+                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
             manager.download_items.insert(id.clone(), item.clone());
             let handle = tokio::spawn(async move {
                 let _ = item.start().await;
@@ -277,9 +287,14 @@ impl DownloadManager {
         };
         eprintln!("I am here 2");
         let new_item =
-            DownloadItem::create_from_data(self.client.clone(), item_data, self.poll_every.clone())
-                .await
-                .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
+            DownloadItem::create_from_data(
+                self.client.clone(),
+                item_data,
+                self.poll_every.clone(),
+                self.bandwidth_limiter.clone(),
+            )
+            .await
+            .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
         let item_clone = new_item.clone();
         let handle = tokio::spawn(async move {
             let _ = item_clone.start().await;

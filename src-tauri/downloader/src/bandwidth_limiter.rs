@@ -29,32 +29,34 @@ impl BandwidthLimiter {
         }
 
         let bytes_f = bytes as f64;
-        loop {
-            let sleep_duration = {
-                let mut tokens = self.tokens.lock().await;
-                let mut last_refill = self.last_refill.lock().await;
+        let capacity = max_rate as f64;
 
-                let now = Instant::now();
-                let elapsed = now.duration_since(*last_refill).as_secs_f64();
-                let capacity = max_rate as f64;
-                
-                *tokens = (*tokens + elapsed * max_rate as f64).min(capacity);
-                *last_refill = now;
+        let sleep_duration = {
+            let mut tokens = self.tokens.lock().await;
+            let mut last_refill = self.last_refill.lock().await;
 
-                if *tokens >= bytes_f {
-                    *tokens -= bytes_f;
-                    None
-                } else {
-                    let deficit = bytes_f - *tokens;
-                    Some(Duration::from_secs_f64(deficit / max_rate as f64))
-                }
-            };
+            let now = Instant::now();
+            let elapsed = now.duration_since(*last_refill).as_secs_f64();
+            *tokens = (*tokens + elapsed * max_rate as f64).min(capacity);
+            *last_refill = now;
 
-            if let Some(duration) = sleep_duration {
-                tokio::time::sleep(duration).await;
+            if *tokens >= bytes_f {
+                // Enough tokens available: consume them and proceed immediately.
+                *tokens -= bytes_f;
+                None
             } else {
-                break;
+                // Consume everything available, then sleep for the deficit.
+                // No retry loop: the sleep already covers the remaining bytes
+                // at the sustained rate, so looping would over-wait.
+                let available = *tokens;
+                *tokens = 0.0;
+                let deficit = bytes_f - available;
+                Some(Duration::from_secs_f64(deficit / max_rate as f64))
             }
+        };
+
+        if let Some(duration) = sleep_duration {
+            tokio::time::sleep(duration).await;
         }
     }
 }

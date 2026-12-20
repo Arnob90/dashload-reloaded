@@ -1,3 +1,4 @@
+use crate::bandwidth_limiter::BandwidthLimiter;
 use crate::download_data::DownloadData;
 use crate::download_run_error::{DownloadRunError, FailureDetails};
 use crate::download_status::{DownloadState, DownloadStatus};
@@ -59,6 +60,7 @@ impl DownloadItem {
         client: reqwest::Client,
         mut download_data: DownloadData,
         polling_rate: Arc<AtomicDuration>,
+        global_bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         // 1. Pre-allocate target file on disk if filesize is known
         let file_exists = tokio::fs::metadata(&download_data.filepath).await.is_ok();
@@ -84,10 +86,12 @@ impl DownloadItem {
         // 2. Generate segment data definitions
         let segment_datas = download_data.segments;
         
-        // 3. Create bandwidth limiter if bandwidth limit is set
-        let bandwidth_limiter = download_data
-            .bandwidth_limit
-            .map(|limit| Arc::new(crate::bandwidth_limiter::BandwidthLimiter::new(limit)));
+        // 3. Prefer a per-download limit; fall back to the manager-level global limiter
+        let bandwidth_limiter = if let Some(limit) = download_data.bandwidth_limit {
+            Some(Arc::new(crate::bandwidth_limiter::BandwidthLimiter::new(limit)))
+        } else {
+            global_bandwidth_limiter.clone()
+        };
         
         // 4. Initialize InPlaceSegments and collect their receivers
         let mut segments = Vec::new();
