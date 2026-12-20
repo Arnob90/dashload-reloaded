@@ -28,24 +28,53 @@ impl BandwidthLimiter {
             return;
         }
 
-        let mut tokens = self.tokens.lock().await;
-        let mut last_refill = self.last_refill.lock().await;
+        let bytes_f = bytes as f64;
+        loop {
+            let sleep_duration = {
+                let mut tokens = self.tokens.lock().await;
+                let mut last_refill = self.last_refill.lock().await;
 
-        let now = Instant::now();
-        let elapsed = now.duration_since(*last_refill).as_secs_f64();
-        
-        // Refill tokens
-        let new_tokens = elapsed * max_rate as f64;
-        *tokens = (*tokens + new_tokens).min(max_rate as f64);
-        *last_refill = now;
+                let now = Instant::now();
+                let elapsed = now.duration_since(*last_refill).as_secs_f64();
+                let capacity = max_rate as f64;
+                
+                *tokens = (*tokens + elapsed * max_rate as f64).min(capacity);
+                *last_refill = now;
 
-        if *tokens < bytes as f64 {
-            let needed = bytes as f64 - *tokens;
-            let sleep_time = Duration::from_secs_f64(needed / max_rate as f64);
-            tokio::time::sleep(sleep_time).await;
-            *tokens = 0.0;
-        } else {
-            *tokens -= bytes as f64;
+                if *tokens >= bytes_f {
+                    *tokens -= bytes_f;
+                    None
+                } else {
+                    let deficit = bytes_f - *tokens;
+                    Some(Duration::from_secs_f64(deficit / max_rate as f64))
+                }
+            };
+
+            if let Some(duration) = sleep_duration {
+                tokio::time::sleep(duration).await;
+            } else {
+                break;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_bandwidth_limiter_basic() {
+        let limiter = BandwidthLimiter::new(1000); // 1KB/s
+        let start = Instant::now();
+        // Acquire 500 bytes should be immediate
+        limiter.acquire(500).await;
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_millis() < 50);
+
+        // Acquire another 1000 bytes should require sleeping
+        limiter.acquire(1000).await;
+        let elapsed_total = start.elapsed();
+        assert!(elapsed_total.as_millis() >= 400); // roughly 500 bytes deficit / 1000 bytes/sec = 0.5s
     }
 }

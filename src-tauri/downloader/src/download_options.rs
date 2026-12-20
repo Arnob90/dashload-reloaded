@@ -31,6 +31,8 @@ pub struct DownloadOptions {
     pub retry_scheme: RetryScheme,
     /// Optional pre-existing ID. A new UUID is generated when `None`.
     pub id: Option<String>,
+    /// Optional bandwidth limit in bytes per second. None for unlimited.
+    pub bandwidth_limit: Option<u64>,
 }
 
 impl DownloadOptions {
@@ -45,6 +47,7 @@ impl DownloadOptions {
             request_headers: RequestHeaders::default(),
             retry_scheme: RetryScheme::default(),
             id: None,
+            bandwidth_limit: None,
         }
     }
 
@@ -173,7 +176,14 @@ mod tests {
             .with_headers(custom_headers())
             .with_retry(custom_retry());
 
+        // Ensure bandwidth_limit is included in serialization
+        let bandwidth_limit_before = opts.bandwidth_limit;
         let value = serde_json::to_value(&opts).expect("serialize DownloadOptions");
+        if bandwidth_limit_before.is_some() {
+            assert!(value.as_object().unwrap().contains_key("bandwidth_limit"), "bandwidth_limit missing from serialization");
+        } else {
+            assert_eq!(value["bandwidth_limit"], serde_json::Value::Null, "bandwidth_limit should be null when None");
+        }
         let object = value.as_object().expect("DownloadOptions is a JSON object");
 
         let expected_keys = [
@@ -184,6 +194,7 @@ mod tests {
             "request_headers",
             "retry_scheme",
             "id",
+            "bandwidth_limit",
         ];
         assert_eq!(object.len(), expected_keys.len());
         for key in expected_keys {

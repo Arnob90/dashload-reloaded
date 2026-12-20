@@ -12,6 +12,7 @@ use crate::segmented_verifier::SegmentVerificationError;
 use crate::segmented_verifier::verify_segmented;
 use crate::serialization_error::DataSerializationError;
 use crate::verifier::{VerifierMaybe, VerifyError};
+use crate::bandwidth_limiter::BandwidthLimiter;
 use atomic_time::{AtomicDuration, Ordering};
 use dashmap::DashMap;
 use serde::Serialize;
@@ -59,7 +60,9 @@ pub struct DownloadManager {
     /// stop/retry before reusing a file path.
     pub runner_handles: DashMap<String, tokio::task::JoinHandle<()>>,
     /// Per-download operation locks serializing stop/resume/retry transitions.
-    op_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    pub op_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    /// Global bandwidth limiter shared across all downloads.
+    pub bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
 }
 
 impl DownloadManager {
@@ -71,6 +74,7 @@ impl DownloadManager {
             .build()
             .expect("Failed to build default reqwest client")
     }
+
     /// Creates a new, empty `DownloadManager`.
     ///
     /// # Arguments
@@ -83,22 +87,83 @@ impl DownloadManager {
             client,
             runner_handles: DashMap::new(),
             op_locks: DashMap::new(),
+            bandwidth_limiter: None,
         }
     }
 
-    /// Sets the polling interval atomically. All active segments pick up the
-    /// new rate on their next progress tick.
-    pub fn set_poll_every(&self, poll_every_ms: u64) {
-        self.poll_every
-            .store(Duration::from_millis(poll_every_ms), Ordering::SeqCst);
+    /// Sets a global bandwidth limit for all active downloads.
+    ///
+    /// # Arguments
+    /// * `bytes_per_sec` - Bandwidth limit in bytes per second. `None` for unlimited.
+    pub fn set_bandwidth_limit(&mut self, bytes_per_sec: Option<u64>) {
+        if let Some(bytes) = bytes_per_sec {
+            if self.bandwidth_limiter.is_none() {
+                self.bandwidth_limiter = Some(Arc::new(BandwidthLimiter::new(bytes)));
+            } else {
+                self.bandwidth_limiter
+                    .as_ref()
+                    .unwrap()
+                    .set_rate(bytes);
+            }
+        } else if self.bandwidth_limiter.is_some() {
+            self.bandwidth_limiter = None;
+        }
     }
 
-    /// Returns the per-download operation lock, creating it on first use.
-    fn op_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.op_locks
-            .entry(id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+    /// Adds a new download (handles both single-segment and multi-segment downloads).
+    ///
+    /// Fetches the file size first to determine if multi-segment chunking can be used,
+    /// initializes the download item, generates a unique ID (unless one is supplied via
+    /// [`DownloadOptions::id`]), and starts it in a background task.
+    ///
+    /// # Errors
+    /// - `ManagerError::SegmentedNotSupported` if the server does not support segmented
+    ///   downloads. Providing a fallback is the caller's responsibility (e.g. retrying
+    ///   with a single segment).
+    pub async fn add_download(&self, opts: DownloadOptions) -> Result<String, ManagerError> {
+        let DownloadOptions {
+            url,
+            filepath,
+            number_of_segments,
+            verifier,
+            request_headers,
+            retry_scheme,
+            id,
+            bandwidth_limit,
+        } = opts;
+        let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
+        println!(
+            "Adding download: {} -> {:?} ({} segments)",
+            url, filepath, number_of_segments
+        );
+        let data = self
+            .get_download_data(
+                url,
+                filepath,
+                number_of_segments,
+                verifier,
+                request_headers,
+                retry_scheme,
+                bandwidth_limit,
+            )
+            .await?;
+        // 2. Construct the DownloadItem
+        let item =
+            DownloadItem::create_from_data(self.client.clone(), data, self.poll_every.clone())
+                .await
+                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+
+        self.download_items.insert(id.clone(), item.clone());
+
+        // 3. Spawn background runner task
+        let item_clone = item.clone();
+        let handle = tokio::spawn(async move {
+            let _ = item_clone.start().await;
+        });
+        self.runner_handles.insert(id.clone(), handle);
+        eprintln!("Download added with ID: {}", id);
+
+        Ok(id)
     }
 
     /// Reconstructs a `DownloadManager` from a previously saved session snapshot of download data.
@@ -136,6 +201,7 @@ impl DownloadManager {
         verifier: VerifierMaybe,
         request_headers: RequestHeaders,
         retry_scheme: RetryScheme,
+        bandwidth_limit: Option<u64>,
     ) -> Result<DownloadData, ManagerError> {
         if number_of_segments == 1 {
             return Ok(DownloadDataFactory::new_normal(
@@ -144,6 +210,7 @@ impl DownloadManager {
                 verifier,
                 request_headers,
                 retry_scheme,
+                bandwidth_limit,
             ));
         }
         let header_map = request_headers
@@ -169,7 +236,7 @@ impl DownloadManager {
                 segmented_possible.err().unwrap().to_string(),
             ));
         }
-        Ok(DownloadDataFactory::new_segmented(
+        let mut data = DownloadDataFactory::new_segmented(
             url,
             filepath,
             filesize_maybe.unwrap(),
@@ -177,61 +244,9 @@ impl DownloadManager {
             verifier,
             header_map,
             retry_scheme,
-        ))
-    }
-
-    /// Adds a new download (handles both single-segment and multi-segment downloads).
-    ///
-    /// Fetches the file size first to determine if multi-segment chunking can be used,
-    /// initializes the download item, generates a unique ID (unless one is supplied via
-    /// [`DownloadOptions::id`]), and starts it in a background task.
-    ///
-    /// # Errors
-    /// - `ManagerError::SegmentedNotSupported` if the server does not support segmented
-    ///   downloads. Providing a fallback is the caller's responsibility (e.g. retrying
-    ///   with a single segment).
-    pub async fn add_download(&self, opts: DownloadOptions) -> Result<String, ManagerError> {
-        let DownloadOptions {
-            url,
-            filepath,
-            number_of_segments,
-            verifier,
-            request_headers,
-            retry_scheme,
-            id,
-        } = opts;
-        let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-        println!(
-            "Adding download: {} -> {:?} ({} segments)",
-            url, filepath, number_of_segments
         );
-        let data = self
-            .get_download_data(
-                url,
-                filepath,
-                number_of_segments,
-                verifier,
-                request_headers,
-                retry_scheme,
-            )
-            .await?;
-        // 2. Construct the DownloadItem
-        let item =
-            DownloadItem::create_from_data(self.client.clone(), data, self.poll_every.clone())
-                .await
-                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
-
-        self.download_items.insert(id.clone(), item.clone());
-
-        // 3. Spawn background runner task
-        let item_clone = item.clone();
-        let handle = tokio::spawn(async move {
-            let _ = item_clone.start().await;
-        });
-        self.runner_handles.insert(id.clone(), handle);
-        eprintln!("Download added with ID: {}", id);
-
-        Ok(id)
+        data.bandwidth_limit = bandwidth_limit;
+        Ok(data)
     }
 
     /// Resumes a paused download from its saved state.
@@ -274,6 +289,7 @@ impl DownloadManager {
         self.download_items.insert(id.to_string(), new_item);
         Ok(())
     }
+
     pub async fn retry(&self, id: &str) -> Result<String, ManagerError> {
         let lock = self.op_lock(id);
         let _op_guard = lock.lock().await;
@@ -312,6 +328,7 @@ impl DownloadManager {
         )
         .await
     }
+
     /// Pauses an active download by its unique ID.
     pub fn pause(&self, id: &str) -> Result<(), ManagerError> {
         let item = self
@@ -481,5 +498,13 @@ impl DownloadManager {
         let json_str = serde_json::to_string(&snapshot)?;
         fs::write(&to_save_to, json_str).await?;
         Ok(())
+    }
+
+    /// Returns the per-download operation lock, creating it on first use.
+    fn op_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.op_locks
+            .entry(id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 }

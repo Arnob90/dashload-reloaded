@@ -84,6 +84,7 @@ impl DownloadDataFactory {
             verifier,
             retry_scheme,
             elapsed_ms: 0,
+            bandwidth_limit: None,
         }
     }
 
@@ -94,6 +95,7 @@ impl DownloadDataFactory {
         verifier: VerifierMaybe,
         request_headers: RequestHeaders,
         retry_scheme: RetryScheme,
+        bandwidth_limit: Option<u64>,
     ) -> DownloadData {
         DownloadData {
             url: url.clone(),
@@ -112,6 +114,7 @@ impl DownloadDataFactory {
             verifier,
             retry_scheme,
             elapsed_ms: 0,
+            bandwidth_limit,
         }
     }
 
@@ -136,6 +139,7 @@ mod deserialize_tests {
             VerifierMaybe::none(),
             RequestHeaders::default(),
             RetryScheme::default(),
+            None, // bandwidth_limit
         )
     }
 

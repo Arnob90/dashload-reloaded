@@ -1,3 +1,4 @@
+use crate::bandwidth_limiter::BandwidthLimiter;
 use crate::download_run_error::{DownloadRunError, FailureDetails};
 use crate::download_status::{DownloadState, DownloadStatus};
 use crate::info_getters::get_filesize;
@@ -108,6 +109,8 @@ pub struct InPlaceSegment {
     pub command_reciever: watch::Receiver<SegmentCommand>,
     /// Retry scheme for download
     pub retry_scheme: RetryScheme,
+    /// Optional bandwidth limiter
+    pub bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
 }
 
 impl InPlaceSegment {
@@ -142,6 +145,7 @@ impl InPlaceSegment {
         command_reciever: watch::Receiver<SegmentCommand>,
         prev_state: DownloadState,
         retry_scheme: RetryScheme,
+        bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
     ) -> Result<(InPlaceSegment, watch::Receiver<DownloadStatus>), SegmentVerificationError> {
         let (sender, reciever) = watch::channel(DownloadStatus {
             total: InPlaceSegment::get_total_size(client.clone(), &given_data).await,
@@ -155,6 +159,7 @@ impl InPlaceSegment {
             polling_rate,
             command_reciever,
             retry_scheme,
+            bandwidth_limiter,
         };
         Ok((required_segment, reciever))
     }
@@ -255,6 +260,11 @@ impl InPlaceSegment {
             };
 
             if let Some(next_chunk) = next_chunk_maybe {
+                // Apply bandwidth limit
+                if let Some(limiter) = &self.bandwidth_limiter {
+                    limiter.acquire(next_chunk.len()).await;
+                }
+
                 let chunk_size = next_chunk.len() as u64;
                 file.write_all(&next_chunk).await?;
                 *downloaded += chunk_size;

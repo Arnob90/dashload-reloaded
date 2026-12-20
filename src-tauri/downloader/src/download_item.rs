@@ -49,6 +49,8 @@ pub struct DownloadItem {
     pub retry_scheme: crate::retry_scheme::RetryScheme,
     /// Time elapsed since the download started
     pub elapsed: AtomicDuration,
+    /// Optional bandwidth limit in bytes per second (None for unlimited)
+    pub bandwidth_limit: Option<u64>,
 }
 
 impl DownloadItem {
@@ -81,7 +83,13 @@ impl DownloadItem {
 
         // 2. Generate segment data definitions
         let segment_datas = download_data.segments;
-        // 3. Initialize InPlaceSegments and collect their receivers
+        
+        // 3. Create bandwidth limiter if bandwidth limit is set
+        let bandwidth_limiter = download_data
+            .bandwidth_limit
+            .map(|limit| Arc::new(crate::bandwidth_limiter::BandwidthLimiter::new(limit)));
+        
+        // 4. Initialize InPlaceSegments and collect their receivers
         let mut segments = Vec::new();
         let mut status_receivers = Vec::new();
         let (segment_commander, reciever) = watch::channel(SegmentCommand::Nothing);
@@ -94,6 +102,7 @@ impl DownloadItem {
                 req_reciever,
                 download_data.state.clone(),
                 download_data.retry_scheme.clone(),
+                bandwidth_limiter.clone(),
             )
             .await?;
             segments.push(segment);
@@ -112,6 +121,7 @@ impl DownloadItem {
             verify_result_sender: sender,
             retry_scheme: download_data.retry_scheme,
             elapsed: AtomicDuration::new(Duration::from_millis(download_data.elapsed_ms)),
+            bandwidth_limit: download_data.bandwidth_limit,
         });
         Ok(item)
     }
@@ -332,6 +342,7 @@ impl DownloadItem {
                 .elapsed
                 .load(std::sync::atomic::Ordering::SeqCst)
                 .as_millis() as u64,
+            bandwidth_limit: self.bandwidth_limit,
         }
     }
 
