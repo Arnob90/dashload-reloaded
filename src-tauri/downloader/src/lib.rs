@@ -1,3 +1,4 @@
+pub mod bandwidth_limiter;
 pub mod download_data;
 pub mod download_data_factory;
 pub mod download_item;
