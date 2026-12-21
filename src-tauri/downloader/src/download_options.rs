@@ -81,9 +81,15 @@ impl DownloadOptions {
         self
     }
 
-    /// Sets the bandwidth limit in bytes per second. `None` means unlimited.
+    /// Sets the bandwidth limit in bytes per second.
+    ///
+    /// `None` means unlimited. `bytes_per_sec == 0` is also treated as
+    /// unlimited (no throttling, no division-by-zero risk).
     pub fn with_bandwidth_limit(mut self, bytes_per_sec: u64) -> Self {
-        self.bandwidth_limit = Some(bytes_per_sec);
+        self.bandwidth_limit = match bytes_per_sec {
+            0 => None,
+            n => Some(n),
+        };
         self
     }
 }

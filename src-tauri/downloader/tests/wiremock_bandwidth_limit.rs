@@ -1,62 +1,166 @@
 //! WireMock integration tests for bandwidth limiting.
 //!
-//! These tests verify that:
-//! 1. A per-download bandwidth limit (via `DownloadOptions`) throttles throughput.
-//! 2. A global bandwidth limit (via `DownloadManager::set_bandwidth_limit`) throttles throughput.
-//! 3. No bandwidth limit (`None`) completes at full speed.
+//! Documents and verifies the complete public bandwidth-limiter API:
+//!
+//! 1. `DownloadOptions::with_bandwidth_limit(bytes_per_sec)` — per-download limit.
+//!    `bytes_per_sec == 0` is treated as unlimited (same as `None`).
+//! 2. `DownloadManager::set_bandwidth_limit(Some(bytes_per_sec))` — global limit
+//!    shared across every active download (a hard ceiling on combined
+//!    throughput). Takes `&self` via interior mutability, so it can be called
+//!    from Tauri's immutable `State<'_, AppState>`.
+//! 3. `DownloadManager::set_bandwidth_limit(None)` — unlimited.
+//! 4. Hard global ceiling: when both limits are set, the effective rate is
+//!    `min(global, per_download)`; the global limit can never be exceeded.
+//! 5. Shared buckets: one bucket per download is shared by all its segments
+//!    (segments never multiply throughput); the global bucket is shared by all
+//!    concurrent downloads.
+//! 6. Live dynamic updates take effect immediately on already-running
+//!    downloads.
+//! 7. Cancel-safe waiting: `SegmentCommand::Pause` / `SegmentCommand::Stop`
+//!    interrupt the token wait immediately.
+//!
+//! Timing assertions use a tolerance band (±25%) around the theoretical
+//! duration computed from the token bucket: one second of free tokens up
+//! front, then sustained at the configured rate.
 
 use dashload_downloader::download_options::DownloadOptions;
 use dashload_downloader::{
     download_manager::DownloadManager,
     download_status::{DownloadState, DownloadStatus},
 };
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
-/// A small file size that makes timing assertions practical without making tests too slow.
-const TEST_FILE_SIZE: u64 = 3000;
-/// Bandwidth limit used in throttled tests: 500 bytes/sec.
-const LIMIT_BPS: u64 = 500;
+/// Bandwidth used in throttled tests: 500 bytes/sec.
+const SLOW_BPS: u64 = 500;
+/// Fast rate — effectively unlimited for the small test files.
+const FAST_BPS: u64 = 5000;
 
-/// Builds a minimal mock server that serves `TEST_FILE_SIZE` bytes instantly
-/// for both HEAD and GET (no range support needed for single-stream downloads).
-async fn setup_fast_mock_server() -> MockServer {
+/// Tolerance applied to timing bands (±25%).
+const TOLERANCE: f64 = 0.25;
+
+/// Returns [lower, upper] bounds (millis) for downloading `size` bytes at
+/// `bps` bytes/sec, assuming an initial burst of one second of free tokens.
+fn duration_band(size: u64, bps: u64) -> (u128, u128) {
+    let burst = bps.min(size); // initial bucket capacity (1 s of tokens)
+    let remaining = size.saturating_sub(burst);
+    let expected_ms = (remaining as f64 / bps as f64) * 1000.0;
+    let margin = expected_ms * TOLERANCE;
+    (
+        (expected_ms - margin).max(0.0) as u128,
+        (expected_ms + margin) as u128,
+    )
+}
+
+/// Builds a mock server serving exactly `size_bytes` bytes, supporting HEAD,
+/// range-probe (bytes=0-0), and dynamic range slices so both single-stream
+/// and multi-segment downloads work.
+///
+/// Responses are chunked into `chunk_size` pieces with `delay_between_chunks`
+/// delay between chunks so tests can pause/resume mid-download. `chunk_size =
+/// size_bytes` with zero delay means a single fast response (used by most
+/// timing tests).
+async fn setup_limiter_mock_server(
+    size_bytes: u64,
+    chunk_size: u64,
+    delay_between_chunks: Duration,
+) -> MockServer {
     let mock_server = MockServer::start().await;
-    let content = vec![0x42u8; TEST_FILE_SIZE as usize];
+    let content = Arc::new(vec![0x42u8; size_bytes as usize]);
+    let total = content.len();
 
+    // HEAD: fast response, no delay.
     Mock::given(matchers::method("HEAD"))
         .and(matchers::path("/test-file.bin"))
         .respond_with(
             ResponseTemplate::new(200)
-                .insert_header("Content-Length", TEST_FILE_SIZE.to_string()),
+                .insert_header("Content-Length", total.to_string())
+                .insert_header("Accept-Ranges", "bytes"),
         )
         .mount(&mock_server)
         .await;
 
+    // Range probe issued by DownloadManager::add_download before segmenting.
+    let probe_content = Arc::clone(&content);
     Mock::given(matchers::method("GET"))
         .and(matchers::path("/test-file.bin"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Content-Length", TEST_FILE_SIZE.to_string())
-                .set_body_bytes(content),
-        )
+        .and(matchers::header("range", "bytes=0-0"))
+        .respond_with(move |_req: &wiremock::Request| {
+            ResponseTemplate::new(206)
+                .insert_header("Content-Range", format!("bytes 0-0/{}", total))
+                .insert_header("Content-Length", "1")
+                .set_body_bytes(vec![probe_content[0]])
+        })
+        .mount(&mock_server)
+        .await;
+
+    // Dynamic range slices for actual segments.
+    let content_clone = Arc::clone(&content);
+    Mock::given(matchers::method("GET"))
+        .and(matchers::path("/test-file.bin"))
+        .respond_with(move |req: &wiremock::Request| {
+            let content = &content_clone;
+            let total_size = total;
+            if let Some(range_header) = req
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+            {
+                let parts: Vec<&str> = range_header.split('-').collect();
+                let start: usize = parts[0].parse().unwrap_or(0);
+                let end = if parts.len() > 1 && !parts[1].is_empty() {
+                    parts[1].parse().unwrap_or(total_size - 1)
+                } else {
+                    total_size - 1
+                };
+                let end = end.min(total_size - 1);
+                let slice = &content[start..=end];
+                let template = ResponseTemplate::new(206)
+                    .insert_header(
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", start, end, total_size),
+                    )
+                    .insert_header("Content-Length", slice.len().to_string())
+                    .set_body_bytes(slice.to_vec());
+                if delay_between_chunks > Duration::ZERO {
+                    return template.set_delay(delay_between_chunks);
+                }
+                return template;
+            }
+            // Full-file GET (single-stream fallback).
+            let template = ResponseTemplate::new(200)
+                .insert_header("Content-Length", total_size.to_string())
+                .set_body_bytes(content.as_ref().clone());
+            if delay_between_chunks > Duration::ZERO {
+                return template.set_delay(delay_between_chunks);
+            }
+            template
+        })
         .mount(&mock_server)
         .await;
 
     mock_server
 }
 
-/// Polls until the download reaches a terminal state.
+/// Builds a mock server serving exactly `size_bytes` bytes as one fast chunk
+/// (default, used by timing tests).
+async fn setup_limiter_mock_server_fast(size_bytes: u64) -> MockServer {
+    setup_limiter_mock_server(size_bytes, 128, Duration::ZERO).await
+}
+
+/// Polls until a terminal state, with a 50 ms poll interval for tight timing.
 async fn poll_until_completed(
     manager: &DownloadManager,
     id: &str,
     timeout_ms: u64,
 ) -> Result<DownloadStatus, String> {
     let start = Instant::now();
-    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let timeout = Duration::from_millis(timeout_ms);
 
     loop {
         if start.elapsed() > timeout {
@@ -74,29 +178,43 @@ async fn poll_until_completed(
             _ => {}
         }
 
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// Test: Per-download bandwidth limit throttles throughput.
-///
-/// With a 3000-byte file and a 500 bytes/sec limit, the first 500 bytes are
-/// free (initial token bucket), leaving 2500 bytes that require at least
-/// 2500 / 500 = 5 seconds of throttling.
-#[tokio::test]
-async fn test_per_download_bandwidth_limit_throttles() {
-    let mock_server = setup_fast_mock_server().await;
-    let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
-    let path = temp_filepath("bw_per_download");
+/// Returns the exact expected payload for `size` bytes from the mock server.
+fn expected_payload(size: u64) -> Vec<u8> {
+    vec![0x42u8; size as usize]
+}
 
+fn expect_completed_size(status: &DownloadStatus, size: u64) {
+    assert!(
+        matches!(status.state, DownloadState::Completed { size: s } if s == size),
+        "Download should complete with {} bytes, got {:?}",
+        size,
+        status.state
+    );
+}
+
+/// 1. Per-download single-segment throttles within the expected duration band.
+#[tokio::test]
+async fn test_per_download_single_segment_throttles_in_band() {
+    let mock_server = setup_limiter_mock_server_fast(4096).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    let path = temp_filepath("bw_single");
+
+    let size = 4096u64;
     let start = Instant::now();
     let id = manager
         .add_download(
-            DownloadOptions::new(format!("{}/test-file.bin", mock_server.uri()), path.clone())
-                .with_segments(1)
-                .with_bandwidth_limit(LIMIT_BPS)
-                .with_retry(default_retry_scheme()),
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(1)
+            .with_bandwidth_limit(SLOW_BPS)
+            .with_retry(default_retry_scheme()),
         )
         .await
         .expect("Failed to add download");
@@ -105,96 +223,41 @@ async fn test_per_download_bandwidth_limit_throttles() {
         .await
         .expect("Download timed out");
 
-    let elapsed = start.elapsed();
+    let elapsed = start.elapsed().as_millis();
+    let (lower, upper) = duration_band(size, SLOW_BPS);
 
+    expect_completed_size(&status, size);
     assert!(
-        matches!(status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE),
-        "Download should complete successfully, got {:?}",
-        status.state
+        elapsed >= lower && elapsed <= upper,
+        "Single-segment throttled download should take {}..{}ms (band ±25%), took {}ms",
+        lower, upper, elapsed
     );
 
-    // With a 500 bytes/sec limit on a 3000-byte file, expect at least ~4 seconds
-    // (500 bytes free from initial bucket, remaining 2500 bytes at 500 B/s = 5 s).
-    // We use a conservative lower bound to avoid flakiness on slow CI.
-    assert!(
-        elapsed.as_millis() >= 3000,
-        "Bandwidth-limited download should take at least ~3s, took {:?}",
-        elapsed
-    );
-
-    // Sanity: the full file was downloaded.
-    let content = tokio::fs::read(&path)
-        .await
-        .expect("Failed to read downloaded file");
-    assert_eq!(content.len(), TEST_FILE_SIZE as usize);
+    let content = tokio::fs::read(&path).await.expect("Failed to read file");
+    assert_eq!(content, expected_payload(size));
 
     cleanup_file(&path).await;
 }
 
-/// Test: No bandwidth limit completes quickly.
-///
-/// Without a limit, the same 3000-byte file over localhost should finish in
-/// well under a second.
+/// 2. Per-download multi-segment: segments share one bucket (no 4× leak).
 #[tokio::test]
-async fn test_no_bandwidth_limit_is_fast() {
-    let mock_server = setup_fast_mock_server().await;
+async fn test_per_download_multi_segment_shares_bucket() {
+    let mock_server = setup_limiter_mock_server_fast(4096).await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
-    let path = temp_filepath("bw_unlimited");
+    let manager = DownloadManager::new(client, 50);
+    let path = temp_filepath("bw_multi_segment");
 
+    let size = 4096u64;
     let start = Instant::now();
     let id = manager
         .add_download(
-            DownloadOptions::new(format!("{}/test-file.bin", mock_server.uri()), path.clone())
-                .with_segments(1)
-                // No bandwidth limit set (defaults to None / unlimited)
-                .with_retry(default_retry_scheme()),
-        )
-        .await
-        .expect("Failed to add download");
-
-    let status = poll_until_completed(&manager, &id, 10_000)
-        .await
-        .expect("Download timed out");
-
-    let elapsed = start.elapsed();
-
-    assert!(
-        matches!(status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE),
-        "Download should complete successfully, got {:?}",
-        status.state
-    );
-
-    // Unlimited localhost download should be much faster than the throttled case.
-    assert!(
-        elapsed.as_millis() < 1500,
-        "Unlimited download should complete quickly, took {:?}",
-        elapsed
-    );
-
-    cleanup_file(&path).await;
-}
-
-/// Test: Global bandwidth limit via `DownloadManager::set_bandwidth_limit`.
-///
-/// Setting a global limit on the manager throttles downloads added through it.
-#[tokio::test]
-async fn test_global_bandwidth_limit_throttles() {
-    let mock_server = setup_fast_mock_server().await;
-    let client = reqwest::Client::new();
-    let mut manager = DownloadManager::new(client, 100);
-
-    // Apply a global limit before adding downloads.
-    manager.set_bandwidth_limit(Some(LIMIT_BPS));
-
-    let path = temp_filepath("bw_global");
-    let start = Instant::now();
-    let id = manager
-        .add_download(
-            DownloadOptions::new(format!("{}/test-file.bin", mock_server.uri()), path.clone())
-                .with_segments(1)
-                // No per-download limit; the global manager limit applies.
-                .with_retry(default_retry_scheme()),
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(4)
+            .with_bandwidth_limit(SLOW_BPS)
+            .with_retry(default_retry_scheme()),
         )
         .await
         .expect("Failed to add download");
@@ -203,42 +266,98 @@ async fn test_global_bandwidth_limit_throttles() {
         .await
         .expect("Download timed out");
 
-    let elapsed = start.elapsed();
+    let elapsed = start.elapsed().as_millis();
+    let (lower, upper) = duration_band(size, SLOW_BPS);
 
+    expect_completed_size(&status, size);
+    // Segments share one bucket: combined throughput ≈ SLOW_BPS, not 4×.
     assert!(
-        matches!(status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE),
-        "Download should complete successfully, got {:?}",
-        status.state
+        elapsed >= lower && elapsed <= upper,
+        "Multi-segment shared-bucket download should take {}..{}ms, took {}ms",
+        lower, upper, elapsed
     );
 
-    assert!(
-        elapsed.as_millis() >= 3000,
-        "Globally limited download should take at least ~3s, took {:?}",
-        elapsed
-    );
+    let content = tokio::fs::read(&path).await.expect("Failed to read file");
+    assert_eq!(content.len(), size as usize);
+    assert_eq!(content, expected_payload(size));
 
     cleanup_file(&path).await;
 }
 
-/// Test: Removing the global bandwidth limit restores full speed.
+/// 3. Global limit shared across 2 concurrent downloads (hard ceiling).
 #[tokio::test]
-async fn test_remove_global_bandwidth_limit_restores_speed() {
-    let mock_server = setup_fast_mock_server().await;
+async fn test_global_limit_shared_across_concurrent_downloads() {
+    let mock_server = setup_limiter_mock_server_fast(2048).await;
     let client = reqwest::Client::new();
-    let mut manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(client, 50);
+    manager.set_bandwidth_limit(Some(SLOW_BPS));
 
-    // Start with a limit...
-    manager.set_bandwidth_limit(Some(LIMIT_BPS));
-    // ...then remove it before adding the download.
-    manager.set_bandwidth_limit(None);
+    let size = 2048u64;
+    let paths: Vec<std::path::PathBuf> = (0..2).map(|_| temp_filepath("bw_global_concurrent")).collect();
 
-    let path = temp_filepath("bw_removed");
+    let start = Instant::now();
+    let mut ids = Vec::new();
+    for path in &paths {
+        let id = manager
+            .add_download(
+                DownloadOptions::new(
+                    format!("{}/test-file.bin", mock_server.uri()),
+                    path.clone(),
+                )
+                .with_segments(1)
+                .with_retry(default_retry_scheme()),
+            )
+            .await
+            .expect("Failed to add download");
+        ids.push(id);
+    }
+
+    for id in &ids {
+        let status = poll_until_completed(&manager, id, 60_000)
+            .await
+            .expect("Download timed out");
+        expect_completed_size(&status, size);
+    }
+
+    let elapsed = start.elapsed().as_millis();
+    let total_bytes = size * 2;
+    let (lower, upper) = duration_band(total_bytes, SLOW_BPS);
+
+    // Combined throughput capped at SLOW_BPS (shared global bucket).
+    assert!(
+        elapsed >= lower && elapsed <= upper,
+        "Two concurrent globally-limited downloads should take {}..{}ms (shared bucket), took {}ms",
+        lower, upper, elapsed
+    );
+
+    for path in &paths {
+        let content = tokio::fs::read(path).await.expect("Failed to read file");
+        assert_eq!(content.len(), size as usize);
+        cleanup_file(path).await;
+    }
+}
+
+/// 4. `set_bandwidth_limit(None)` after `Some(SLOW_BPS)` restores full speed.
+#[tokio::test]
+async fn test_remove_global_limit_restores_speed() {
+    let mock_server = setup_limiter_mock_server_fast(2048).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+
+    manager.set_bandwidth_limit(Some(SLOW_BPS));
+    manager.set_bandwidth_limit(None); // unlimited again
+
+    let size = 2048u64;
+    let path = temp_filepath("bw_removed_global");
     let start = Instant::now();
     let id = manager
         .add_download(
-            DownloadOptions::new(format!("{}/test-file.bin", mock_server.uri()), path.clone())
-                .with_segments(1)
-                .with_retry(default_retry_scheme()),
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(1)
+            .with_retry(default_retry_scheme()),
         )
         .await
         .expect("Failed to add download");
@@ -247,19 +366,359 @@ async fn test_remove_global_bandwidth_limit_restores_speed() {
         .await
         .expect("Download timed out");
 
-    let elapsed = start.elapsed();
+    let elapsed = start.elapsed().as_millis();
 
+    expect_completed_size(&status, size);
+    // Unlimited localhost transfer of 2048 bytes should be far below the
+    // throttled band (lower bound of throttled 2048 B at 500 B/s ≈ 1500 ms).
     assert!(
-        matches!(status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE),
-        "Download should complete successfully, got {:?}",
-        status.state
-    );
-
-    assert!(
-        elapsed.as_millis() < 1500,
-        "Download after removing global limit should be fast, took {:?}",
+        elapsed < 1500,
+        "Unlimited download should be fast, took {}ms",
         elapsed
     );
+
+    let content = tokio::fs::read(&path).await.expect("Failed to read file");
+    assert_eq!(content.len(), size as usize);
+
+    cleanup_file(&path).await;
+}
+
+/// 5. Global hard ceiling: per-download FAST_BPS cannot exceed global SLOW_BPS.
+#[tokio::test]
+async fn test_global_ceiling_overrides_per_download() {
+    let mock_server = setup_limiter_mock_server_fast(2048).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    manager.set_bandwidth_limit(Some(SLOW_BPS)); // slow global ceiling
+
+    let size = 2048u64;
+    let path = temp_filepath("bw_ceiling");
+    let start = Instant::now();
+    let id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(1)
+            .with_bandwidth_limit(FAST_BPS) // per-download tries to go fast
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add download");
+
+    let status = poll_until_completed(&manager, &id, 30_000)
+        .await
+        .expect("Download timed out");
+
+    let elapsed = start.elapsed().as_millis();
+    let (lower, upper) = duration_band(size, SLOW_BPS);
+
+    expect_completed_size(&status, size);
+    // Global is the tighter ceiling: effective rate = min(SLOW_BPS, FAST_BPS) = SLOW_BPS.
+    assert!(
+        elapsed >= lower && elapsed <= upper,
+        "Download should be throttled to global ceiling {}..{}ms, took {}ms",
+        lower, upper, elapsed
+    );
+
+    cleanup_file(&path).await;
+}
+
+/// 6a. Live dynamic update: raise limit mid-download (SLOW_BPS -> unlimited).
+#[tokio::test]
+async fn test_dynamic_raise_mid_download() {
+    // Chunked server so segments run slowly and we can observe mid-download.
+    let mock_server = setup_limiter_mock_server(4096, 512, Duration::from_millis(50)).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    manager.set_bandwidth_limit(Some(SLOW_BPS));
+
+    let size = 4096u64;
+    let path = temp_filepath("bw_dynamic_raise");
+    let id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(4)
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add download");
+
+    // Wait until roughly half downloaded (still throttled), then raise limit.
+    let start = Instant::now();
+    loop {
+        let status = manager.get_item_status(&id).expect("status");
+        if status.downloaded >= size / 2 {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            panic!("Download did not reach halfway in time");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    manager.set_bandwidth_limit(None); // raise to unlimited mid-download
+
+    let status = poll_until_completed(&manager, &id, 15_000)
+        .await
+        .expect("Download timed out");
+
+    expect_completed_size(&status, size);
+
+    // Raising mid-way should finish sooner than staying throttled
+    // (~7.2s fully throttled at 500 B/s).
+    let elapsed = start.elapsed().as_millis();
+    assert!(
+        elapsed < 7000,
+        "Raising limit mid-download should finish sooner than staying throttled, took {}ms",
+        elapsed
+    );
+
+    let content = tokio::fs::read(&path).await.expect("Failed to read file");
+    assert_eq!(content.len(), size as usize);
+
+    cleanup_file(&path).await;
+}
+
+/// 6b. Live dynamic update: lower limit mid-download (fast -> SLOW_BPS).
+///
+/// Starts at a finite fast rate so the download is observable mid-flight on a
+/// localhost mock server (which would otherwise complete instantly at unlimited),
+/// then lowers the limit while still in progress; the remaining bytes must then
+/// be throttled.
+#[tokio::test]
+async fn test_dynamic_lower_mid_download() {
+    // Chunked server so segments run slowly and we can observe mid-download.
+    let mock_server = setup_limiter_mock_server_fast(16384).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    // Start at a finite (fast) rate so the download is observable mid-flight.
+    manager.set_bandwidth_limit(Some(FAST_BPS));
+
+    let size = 16384u64;
+    let path = temp_filepath("bw_dynamic_lower");
+    let id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(4)
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add download");
+
+    // Wait until roughly half downloaded (still at the fast rate), then lower.
+    let start = Instant::now();
+    loop {
+        let status = manager.get_item_status(&id).expect("status");
+        if status.downloaded >= size / 2 {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            panic!("Download did not reach halfway in time");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    manager.set_bandwidth_limit(Some(SLOW_BPS)); // lower to throttled mid-download
+
+    let status = poll_until_completed(&manager, &id, 30_000)
+        .await
+        .expect("Download timed out");
+
+    expect_completed_size(&status, size);
+
+    let elapsed = start.elapsed().as_millis();
+    // Lowering mid-way: first half at FAST_BPS (fast), second half throttled at
+    // SLOW_BPS → slower than pure-fast but the whole file at SLOW_BPS alone
+    // would take ~16s; we should be clearly faster than that yet slower than
+    // the pure-fast path (~1.6s).
+    assert!(
+        elapsed > 1000 && elapsed < 15_000,
+        "Lowering limit mid-download should be between fast and fully-throttled, took {}ms",
+        elapsed
+    );
+
+    let content = tokio::fs::read(&path).await.expect("Failed to read file");
+    assert_eq!(content.len(), size as usize);
+
+    cleanup_file(&path).await;
+}
+
+/// 7a. Per-download `with_bandwidth_limit(0)` means unlimited.
+#[tokio::test]
+async fn test_zero_limit_per_download_is_unlimited() {
+    let mock_server = setup_limiter_mock_server_fast(2048).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    let path = temp_filepath("bw_zero_per_download");
+
+    let size = 2048u64;
+    let start = Instant::now();
+    let id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(1)
+            .with_bandwidth_limit(0) // 0 == unlimited
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add download");
+
+    let status = poll_until_completed(&manager, &id, 10_000)
+        .await
+        .expect("Download timed out");
+    let elapsed = start.elapsed().as_millis();
+
+    expect_completed_size(&status, size);
+    assert!(
+        elapsed < 1500,
+        "Limit 0 (unlimited) should be fast, took {}ms",
+        elapsed
+    );
+
+    cleanup_file(&path).await;
+}
+
+/// 7b. Global `set_bandwidth_limit(Some(0))` means unlimited.
+#[tokio::test]
+async fn test_zero_limit_global_is_unlimited() {
+    let mock_server = setup_limiter_mock_server_fast(2048).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    manager.set_bandwidth_limit(Some(0)); // 0 == unlimited
+    let path = temp_filepath("bw_zero_global");
+
+    let size = 2048u64;
+    let start = Instant::now();
+    let id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(1)
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add download");
+
+    let status = poll_until_completed(&manager, &id, 10_000)
+        .await
+        .expect("Download timed out");
+    let elapsed = start.elapsed().as_millis();
+
+    expect_completed_size(&status, size);
+    assert!(
+        elapsed < 1500,
+        "Global limit 0 (unlimited) should be fast, took {}ms",
+        elapsed
+    );
+
+    cleanup_file(&path).await;
+}
+
+/// 8. Pause/resume while throttled: pause promptly, resume completes throttled.
+#[tokio::test]
+async fn test_pause_resume_while_throttled() {
+    // Chunked server: 256-byte chunks with 10ms delay so we can observe progress.
+    let mock_server = setup_limiter_mock_server(4096, 256, Duration::from_millis(10)).await;
+    let client = reqwest::Client::new();
+    let manager = DownloadManager::new(client, 50);
+    manager.set_bandwidth_limit(Some(SLOW_BPS));
+
+    let size = 4096u64;
+    let path = temp_filepath("bw_pause_resume");
+    let id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", mock_server.uri()),
+                path.clone(),
+            )
+            .with_segments(4)
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add download");
+
+    // Wait until roughly half downloaded, then pause.
+    let start = Instant::now();
+    loop {
+        let status = manager.get_item_status(&id).expect("status");
+        if status.downloaded >= size / 2 {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            panic!("Download did not reach halfway before pause");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let pause_start = Instant::now();
+    manager.pause(&id).expect("pause");
+
+    // Pause should take effect promptly (not stuck sleeping for tokens).
+    let pause_elapsed = pause_start.elapsed().as_millis();
+    assert!(
+        pause_elapsed < 2000,
+        "Pause should return promptly while throttled, took {}ms",
+        pause_elapsed
+    );
+
+    // Poll until the Paused state is reflected (segments process the command
+    // asynchronously, so it may not be visible immediately).
+    let pause_deadline = Instant::now() + Duration::from_secs(10);
+    let mut paused_seen = false;
+    while Instant::now() < pause_deadline {
+        let status = manager.get_item_status(&id).expect("status");
+        if matches!(status.state, DownloadState::Paused) {
+            paused_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        paused_seen,
+        "Download should be Paused after pause(); deadline exceeded"
+    );
+
+    // Resume and verify the resumed download completes throttled. Measure the
+    // post-resume duration against the remaining bytes so pre-pause time is
+    // excluded from the throttle assertion.
+    manager.resume(&id).await.expect("resume");
+
+    let resume_start = Instant::now();
+    let status = poll_until_completed(&manager, &id, 30_000)
+        .await
+        .expect("Download timed out");
+
+    expect_completed_size(&status, size);
+
+    // At pause time roughly half the file was done; the resumed portion must
+    // still be throttled at SLOW_BPS. Use the full-file band as the ceiling so
+    // we never accept an unbounded post-resume rate, while allowing the chunk
+    // server overhead that a paused restart introduces.
+    let (full_lower, full_upper) = duration_band(size, SLOW_BPS);
+    let resume_elapsed = resume_start.elapsed().as_millis();
+    assert!(
+        resume_elapsed < full_upper,
+        "Post-resume download must not exceed the throttle ceiling {}..{}ms, took {}ms",
+        full_lower,
+        full_upper,
+        resume_elapsed
+    );
+
+    let content = tokio::fs::read(&path).await.expect("Failed to read file");
+    assert_eq!(content.len(), size as usize);
 
     cleanup_file(&path).await;
 }

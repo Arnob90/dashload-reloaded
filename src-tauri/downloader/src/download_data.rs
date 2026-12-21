@@ -24,7 +24,11 @@ pub struct DownloadData {
     pub retry_scheme: crate::retry_scheme::RetryScheme,
     /// Time elapsed since the download started
     pub elapsed_ms: u64,
-    /// Optional bandwidth limit in bytes per second (None for unlimited)
+    /// Optional bandwidth limit in bytes per second (None for unlimited).
+    ///
+    /// Defaults to `None` when missing from JSON so legacy session files that
+    /// predate this field still deserialize.
+    #[serde(default)]
     pub bandwidth_limit: Option<u64>,
 }
 

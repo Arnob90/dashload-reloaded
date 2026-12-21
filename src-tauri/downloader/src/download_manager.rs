@@ -62,7 +62,11 @@ pub struct DownloadManager {
     /// Per-download operation locks serializing stop/resume/retry transitions.
     pub op_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     /// Global bandwidth limiter shared across all downloads.
-    pub bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
+    ///
+    /// Interior-mutable so `set_bandwidth_limit(&self)` works behind Tauri's
+    /// shared `State`. Updates apply to already-running downloads and act as a
+    /// hard ceiling across concurrent downloads combined.
+    pub bandwidth_limiter: Arc<std::sync::Mutex<Option<Arc<BandwidthLimiter>>>>,
 }
 
 impl DownloadManager {
@@ -87,27 +91,45 @@ impl DownloadManager {
             client,
             runner_handles: DashMap::new(),
             op_locks: DashMap::new(),
-            bandwidth_limiter: None,
+            bandwidth_limiter: Arc::new(std::sync::Mutex::new(Some(Arc::new(
+                BandwidthLimiter::new(0),
+            )))),
         }
     }
 
     /// Sets a global bandwidth limit for all active downloads.
     ///
+    /// Takes `&self` (interior mutability) so it works behind Tauri's shared
+    /// `State<'_, AppState>`. The limiter is shared by reference across all
+    /// downloads, so updates apply to **already-running** downloads immediately
+    /// and the limit is a hard ceiling across concurrent downloads combined.
+    ///
+    /// `bytes_per_sec == 0` is treated as unlimited, same as `None`.
+    ///
     /// # Arguments
-    /// * `bytes_per_sec` - Bandwidth limit in bytes per second. `None` for unlimited.
-    pub fn set_bandwidth_limit(&mut self, bytes_per_sec: Option<u64>) {
-        if let Some(bytes) = bytes_per_sec {
-            if self.bandwidth_limiter.is_none() {
-                self.bandwidth_limiter = Some(Arc::new(BandwidthLimiter::new(bytes)));
-            } else {
-                self.bandwidth_limiter
-                    .as_ref()
-                    .unwrap()
-                    .set_rate(bytes);
-            }
-        } else if self.bandwidth_limiter.is_some() {
-            self.bandwidth_limiter = None;
+    /// * `bytes_per_sec` - Bandwidth limit in bytes per second. `None` for
+    ///   unlimited. `0` also means unlimited.
+    pub fn set_bandwidth_limit(&self, bytes_per_sec: Option<u64>) {
+        let mut slot = self
+            .bandwidth_limiter
+            .lock()
+            .expect("bandwidth_limiter mutex poisoned");
+        let limiter = slot.as_mut().expect("bandwidth limiter always present");
+        match bytes_per_sec {
+            Some(bytes) if bytes > 0 => limiter.set_rate(bytes),
+            // None or Some(0) -> unlimited (rate 0).
+            _ => limiter.set_rate(0),
         }
+    }
+
+    /// Snapshot of the current global limiter (cloned so callers can drop the
+    /// lock before awaiting network I/O). Always present (rate 0 = unlimited).
+    fn global_bandwidth_limiter(&self) -> Option<Arc<BandwidthLimiter>> {
+        self.bandwidth_limiter
+            .lock()
+            .expect("bandwidth_limiter mutex poisoned")
+            .as_ref()
+            .cloned()
     }
 
     /// Adds a new download (handles both single-segment and multi-segment downloads).
@@ -153,7 +175,7 @@ impl DownloadManager {
                 self.client.clone(),
                 data,
                 self.poll_every.clone(),
-                self.bandwidth_limiter.clone(),
+                self.global_bandwidth_limiter(),
             )
             .await
             .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
@@ -291,7 +313,7 @@ impl DownloadManager {
                 self.client.clone(),
                 item_data,
                 self.poll_every.clone(),
-                self.bandwidth_limiter.clone(),
+                self.global_bandwidth_limiter(),
             )
             .await
             .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
@@ -310,7 +332,7 @@ impl DownloadManager {
         let _op_guard = lock.lock().await;
         // Collect everything inside a block so the DashMap read guard is dropped
         // before `add_download` awaits and re-inserts into the same shard.
-        let (state, url, filepath, number_of_segments, verifier, request_headers, retry_scheme) = {
+        let (state, url, filepath, number_of_segments, verifier, request_headers, retry_scheme, bandwidth_limit) = {
             let item = self
                 .download_items
                 .get(id)
@@ -323,6 +345,7 @@ impl DownloadManager {
                 item.verifier.clone(),
                 item.segments[0].snapshot().headers,
                 item.retry_scheme.clone(),
+                item.bandwidth_limit,
             )
         };
         if !matches!(state, DownloadState::Stopped | DownloadState::Failed(_)) {
@@ -339,7 +362,8 @@ impl DownloadManager {
                 .with_verifier(verifier)
                 .with_headers(request_headers)
                 .with_retry(retry_scheme)
-                .with_id(id),
+                .with_id(id)
+                .with_bandwidth_limit(bandwidth_limit.unwrap_or(0)),
         )
         .await
     }

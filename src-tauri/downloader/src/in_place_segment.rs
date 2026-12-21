@@ -260,9 +260,68 @@ impl InPlaceSegment {
             };
 
             if let Some(next_chunk) = next_chunk_maybe {
-                // Apply bandwidth limit
+                // Apply bandwidth limit. The wait for tokens must be
+                // interruptible by Pause/Stop so a throttled download
+                // responds to a pause promptly instead of sleeping until the
+                // next token refills.
                 if let Some(limiter) = &self.bandwidth_limiter {
-                    limiter.acquire(next_chunk.len()).await;
+                    if let Some(mut delay) = limiter.acquire(next_chunk.len()).await {
+                        // A Pause/Stop may have arrived between the entry check
+                        // (in handle_stream) and now. Check the live command so
+                        // we respond immediately instead of sleeping.
+                        if matches!(
+                            *self.command_reciever.borrow(),
+                            SegmentCommand::Pause | SegmentCommand::Stop
+                        ) {
+                            let cmd = *self.command_reciever.borrow();
+                            return Ok(StreamChunkResult::Interrupted(cmd));
+                        }
+                        let mut cmd_rx = self.command_reciever.clone();
+                        // Re-evaluate the in-flight wait so that a rate
+                        // increase mid-sleep shortens it promptly instead of
+                        // blocking until the full original delay elapses.
+                        let mut wait_until = tokio::time::Instant::now() + delay;
+                        const WAIT_SLICE: Duration = Duration::from_millis(50);
+                        loop {
+                            let remaining = wait_until.saturating_duration_since(tokio::time::Instant::now());
+                            if remaining.is_zero() {
+                                break;
+                            }
+                            let slice = remaining.min(WAIT_SLICE);
+                            tokio::select! {
+                                biased;
+                                _ = cmd_rx.changed() => {
+                                    let cmd = *cmd_rx.borrow();
+                                    if matches!(cmd, SegmentCommand::Pause | SegmentCommand::Stop) {
+                                        return Ok(StreamChunkResult::Interrupted(cmd));
+                                    }
+                                    // A transient/no-op command: continue waiting.
+                                }
+                                _ = tokio::time::sleep(slice) => {
+                                    // Slice elapsed; re-check whether the
+                                    // limiter's rate changed and the wait can
+                                    // be shortened. Otherwise loop to wait
+                                    // the remaining time.
+                                    match limiter.pending_wait() {
+                                        Some(new_wait) if new_wait < delay => {
+                                            wait_until =
+                                                tokio::time::Instant::now() + new_wait;
+                                            delay = new_wait;
+                                            if new_wait.is_zero() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        None => {
+                                            // Rate set to unlimited: proceed now.
+                                            break;
+                                        }
+                                        _ => continue,
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let chunk_size = next_chunk.len() as u64;
