@@ -46,6 +46,8 @@ async fn set_config_file(
     let _ = state.config.send(config.clone());
     // Hot-swap the DownloadManager polling interval when config changes.
     let _ = state.download_manager.set_poll_every(config.polling_rate_ms);
+    // Apply the global bandwidth limit to all active downloads.
+    let _ = state.download_manager.set_bandwidth_limit(config.global_bandwidth_limit);
     Ok(())
 }
 
@@ -169,6 +171,16 @@ async fn verify_download(
     Ok(())
 }
 
+#[tauri::command]
+fn set_download_bandwidth_limit(
+    state: State<'_, AppState>,
+    id: &str,
+    bytes_per_sec: Option<u64>,
+) -> Result<(), ApiError<ManagerError>> {
+    state.download_manager.set_download_bandwidth_limit(id, bytes_per_sec)?;
+    Ok(())
+}
+
 pub fn get_handlers() -> impl Fn(Invoke<tauri::Wry>) -> bool {
     tauri::generate_handler![
         add_download,
@@ -185,6 +197,7 @@ pub fn get_handlers() -> impl Fn(Invoke<tauri::Wry>) -> bool {
         get_config_file,
         set_config_file,
         stop_download,
-        verify_download
+        verify_download,
+        set_download_bandwidth_limit
     ]
 }

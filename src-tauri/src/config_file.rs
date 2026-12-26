@@ -16,6 +16,10 @@ pub struct Config {
     #[serde(default)]
     pub request_headers: RequestHeaders,
     pub polling_rate_ms: u64,
+    /// Global bandwidth limit in bytes per second. `None` (or absent from
+    /// an existing config file) means unlimited.
+    #[serde(default)]
+    pub global_bandwidth_limit: Option<u64>,
 }
 
 impl Default for Config {
@@ -27,6 +31,7 @@ impl Default for Config {
             retry_scheme: RetryScheme::default(),
             request_headers: RequestHeaders::default(),
             polling_rate_ms: 300,
+            global_bandwidth_limit: None,
         }
     }
 }

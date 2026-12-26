@@ -17,6 +17,7 @@ import {
     deleteDownload,
     stopDownload,
     setConfigFile,
+    setDownloadBandwidthLimit,
 } from "./apiCommunicate.ts";
 import type { DownloadStatusMap, DownloadInfo, DownloadDataMap, RequestHeaders, DownloadOptions, Config } from "./typesOfBackend";
 
@@ -250,6 +251,22 @@ export function useStopDownload() {
 
     return useMutation({
         mutationFn: (id: string) => stopDownload(id),
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: downloadKeys.all });
+        },
+    });
+}
+
+/**
+ * Sets a per-download bandwidth limit (KB/s). Pass `null` for unlimited,
+ * which falls back to the global limit (or unlimited if none set).
+ */
+export function useSetDownloadBandwidthLimit() {
+    const queryClient = useQueryClient();
+
+    return useMutation({
+        mutationFn: ({ id, bytesPerSec }: { id: string; bytesPerSec: number | null }) =>
+            setDownloadBandwidthLimit(id, bytesPerSec),
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: downloadKeys.all });
         },

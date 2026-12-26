@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
-import { ActionIcon, Box, Flex, Group, Badge, Menu, Progress, Table, Text, Tooltip } from "@mantine/core";
+import { ActionIcon, Box, Flex, Group, Badge, Menu, Progress, Table, Text, Tooltip, Button, NumberInput } from "@mantine/core";
 import { bytesToMIB } from "../../code/utils.ts";
 import {
     createColumnHelper,
@@ -18,10 +18,11 @@ import {
     useResumeDownload,
     useDeleteDownload,
     useRetryDownload,
-    useStopDownload
+    useStopDownload,
+    useSetDownloadBandwidthLimit,
 } from "../../code/useDownloads.ts";
 import { notifications } from "@mantine/notifications";
-import { ChevronRight, SquareStop, FolderOpen, Pause, Trash, FileArchive, FileCode, File as DefaultFile, RotateCcw, CircleAlert } from "lucide-react";
+import { ChevronRight, SquareStop, FolderOpen, Pause, Trash, FileArchive, FileCode, File as DefaultFile, RotateCcw, CircleAlert, Download } from "lucide-react";
 import { revealItemInDir, openPath } from "@tauri-apps/plugin-opener"
 import { useTableEntries, TableEntry } from "./tableEntry.ts";
 import { formatTime } from "../../code/utils.ts";
@@ -76,6 +77,9 @@ export function DownloadTable() {
     const { mutate: deleteDownload } = useDeleteDownload();
     const { mutate: retryDownload } = useRetryDownload();
     const { mutate: stopDownload } = useStopDownload();
+    const { mutate: setDownloadBandwidthLimit } = useSetDownloadBandwidthLimit();
+    const [limitEditId, setLimitEditId] = useState<string | null>(null);
+    const [limitValue, setLimitValue] = useState("");
     const [sorting, setSorting] = useState<SortingState>([])
     const handleOpenInFileManager = (path: string) => {
         revealItemInDir(path)
@@ -151,6 +155,21 @@ export function DownloadTable() {
             }
         });
     }, [stopDownload]);
+
+    const handleSetBandwidthLimit = useCallback((id: string, kbPerSec: string | null) => {
+        const value = kbPerSec === null || kbPerSec.trim() === "" ? null : Number(kbPerSec) * 1024;
+        setDownloadBandwidthLimit({ id, bytesPerSec: value }, {
+            onError: (err) => {
+                notifications.show({
+                    title: "Failed to Set Bandwidth Limit",
+                    message: err.message,
+                    color: "red",
+                });
+            },
+        });
+        setLimitEditId(null);
+        setLimitValue("");
+    }, [setDownloadBandwidthLimit]);
     const columns = useMemo(
         () => columnHelper.columns([
             columnHelper.display({
@@ -428,6 +447,38 @@ export function DownloadTable() {
                                     <Menu.Item leftSection={<SquareStop size={16} />} className={style.stop_download_menu_item} onClick={() => handleStop(row.original.id)}>
                                         Stop Download
                                     </Menu.Item>
+                                    <Menu.Item
+                                        leftSection={<Download size={16} />}
+                                        onClick={() => {
+                                            setLimitEditId(row.original.id);
+                                            setLimitValue("");
+                                        }}
+                                    >
+                                        Bandwidth Limit (KB/s)
+                                    </Menu.Item>
+                                    {limitEditId === row.original.id && (
+                                        <Menu.Item closeMenuOnClick={false}>
+                                            <Flex direction="column" gap="sm" p="md">
+                                                <Text size="xs" c="dimmed">
+                                                    Enter speed in KB/s (leave empty for unlimited)
+                                                </Text>
+                                                <NumberInput
+                                                    value={limitValue}
+                                                    onChange={(val) => setLimitValue(val === null ? "" : String(val))}
+                                                    min={0}
+                                                />
+                                                <Group justify="flex-end" gap="xs">
+                                                    <Button variant="outline" size="xs" onClick={() => {
+                                                        setLimitEditId(null);
+                                                        setLimitValue("");
+                                                    }}>Cancel</Button>
+                                                    <Button size="xs" onClick={() => {
+                                                        handleSetBandwidthLimit(row.original.id, limitValue === "" ? null : limitValue);
+                                                    }}>Apply</Button>
+                                                </Group>
+                                            </Flex>
+                                        </Menu.Item>
+                                    )}
                                     <Menu.Item leftSection={<Trash size={16} />} className={style.delete_menu_item} onClick={() => handleDelete(row.original.id)}>
                                         Delete
                                     </Menu.Item>

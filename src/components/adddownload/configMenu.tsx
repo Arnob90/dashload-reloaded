@@ -178,21 +178,41 @@ export function ConfigMenu({ opened, onClose }: ConfigMenuProps) {
                                         />
 
                                         <NumberInput
-                                            label="UI Polling Rate (ms)"
-                                            description="Lower is smoother; higher saves CPU"
-                                            min={50}
-                                            max={5000}
-                                            step={50}
-                                            value={draft.polling_rate_ms}
+                                            label="Global Bandwidth Limit (KB/s)"
+                                            description="0 or empty for unlimited"
+                                            min={0}
+                                            value={
+                                                typeof draft.global_bandwidth_limit === "number"
+                                                    ? draft.global_bandwidth_limit / 1024
+                                                    : ""
+                                            }
                                             onChange={(val) =>
                                                 setDraft({
                                                     ...draft,
-                                                    polling_rate_ms:
-                                                        typeof val === "number" ? val : 300,
+                                                    global_bandwidth_limit:
+                                                        typeof val === "number" && val > 0
+                                                            ? val * 1024
+                                                            : null,
                                                 })
                                             }
                                         />
                                     </Group>
+
+                                    <NumberInput
+                                        label="UI Polling Rate (ms)"
+                                        description="Lower is smoother; higher saves CPU"
+                                        min={50}
+                                        max={5000}
+                                        step={50}
+                                        value={draft.polling_rate_ms}
+                                        onChange={(val) =>
+                                            setDraft({
+                                                ...draft,
+                                                polling_rate_ms:
+                                                    typeof val === "number" ? val : 300,
+                                            })
+                                        }
+                                    />
                                 </Flex>
                             </Tabs.Panel>
 

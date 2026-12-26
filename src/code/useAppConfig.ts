@@ -37,5 +37,6 @@ export function useAppConfig(): Config {
                 "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0",
         },
         polling_rate_ms: 300,
+        global_bandwidth_limit: null,
     };
 }

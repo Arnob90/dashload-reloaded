@@ -174,3 +174,16 @@ export async function stopDownload(id: string): Promise<void> {
     }
 
 }
+
+export async function setDownloadBandwidthLimit(id: string, bytesPerSec: number | null): Promise<void> {
+    try {
+        await invoke("set_download_bandwidth_limit", {
+            id: id,
+            bytes_per_sec: bytesPerSec,
+        })
+    }
+    catch (err) {
+        throw ManagerApiErrorSchema.parse(err)
+    }
+
+}
