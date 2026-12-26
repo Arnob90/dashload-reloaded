@@ -51,7 +51,10 @@ pub struct DownloadItem {
     /// Time elapsed since the download started
     pub elapsed: AtomicDuration,
     /// Optional bandwidth limit in bytes per second (None for unlimited)
-    pub bandwidth_limit: Option<u64>,
+    pub bandwidth_limit: std::sync::Mutex<Option<u64>>,
+    /// Shared handle used by all segments; replacing its limiter updates a
+    /// running download without changing a limiter shared by other downloads.
+    pub bandwidth_limiter: Arc<std::sync::Mutex<Option<Arc<BandwidthLimiter>>>>,
 }
 
 impl DownloadItem {
@@ -110,6 +113,7 @@ impl DownloadItem {
         };
         
         // 4. Initialize InPlaceSegments and collect their receivers
+        let bandwidth_limiter = Arc::new(std::sync::Mutex::new(bandwidth_limiter));
         let mut segments = Vec::new();
         let mut status_receivers = Vec::new();
         let (segment_commander, reciever) = watch::channel(SegmentCommand::Nothing);
@@ -141,7 +145,8 @@ impl DownloadItem {
             verify_result_sender: sender,
             retry_scheme: download_data.retry_scheme,
             elapsed: AtomicDuration::new(Duration::from_millis(download_data.elapsed_ms)),
-            bandwidth_limit: download_data.bandwidth_limit,
+            bandwidth_limit: std::sync::Mutex::new(download_data.bandwidth_limit),
+            bandwidth_limiter,
         });
         Ok(item)
     }
@@ -362,7 +367,7 @@ impl DownloadItem {
                 .elapsed
                 .load(std::sync::atomic::Ordering::SeqCst)
                 .as_millis() as u64,
-            bandwidth_limit: self.bandwidth_limit,
+            bandwidth_limit: *self.bandwidth_limit.lock().expect("bandwidth limit poisoned"),
         }
     }
 

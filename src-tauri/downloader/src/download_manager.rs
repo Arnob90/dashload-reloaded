@@ -11,9 +11,9 @@ use crate::retry_scheme::RetryScheme;
 use crate::segmented_verifier::SegmentVerificationError;
 use crate::segmented_verifier::verify_segmented;
 use crate::serialization_error::DataSerializationError;
-use crate::verifier::{VerifierMaybe, VerifyError};
 use crate::bandwidth_limiter::BandwidthLimiter;
-use atomic_time::{AtomicDuration, Ordering};
+use crate::verifier::{VerifierMaybe, VerifyError};
+use atomic_time::AtomicDuration;
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -120,6 +120,43 @@ impl DownloadManager {
             // None or Some(0) -> unlimited (rate 0).
             _ => limiter.set_rate(0),
         }
+    }
+
+    /// Sets the bandwidth limit for one download. Changes apply to its active
+    /// segments immediately and do not affect other downloads.
+    ///
+    /// `None` or `Some(0)` removes the per-download cap. The manager-wide cap,
+    /// if configured, continues to apply.
+    pub fn set_download_bandwidth_limit(
+        &self,
+        id: &str,
+        bytes_per_sec: Option<u64>,
+    ) -> Result<(), ManagerError> {
+        let item = self
+            .download_items
+            .get(id)
+            .ok_or(ManagerError::IdDoesNotExist)?;
+        let requested = bytes_per_sec.filter(|rate| *rate > 0);
+        *item
+            .bandwidth_limit
+            .lock()
+            .expect("bandwidth limit poisoned") = requested;
+        let global = self.global_bandwidth_limiter();
+        let limiter = match requested {
+            Some(per_download) => {
+                let effective = match global.as_ref().map(|limiter| limiter.rate()) {
+                    Some(rate) if rate > 0 => rate.min(per_download),
+                    _ => per_download,
+                };
+                Some(Arc::new(BandwidthLimiter::new(effective)))
+            }
+            None => global,
+        };
+        *item
+            .bandwidth_limiter
+            .lock()
+            .expect("bandwidth limiter poisoned") = limiter;
+        Ok(())
     }
 
     /// Snapshot of the current global limiter (cloned so callers can drop the
@@ -345,7 +382,7 @@ impl DownloadManager {
                 item.verifier.clone(),
                 item.segments[0].snapshot().headers,
                 item.retry_scheme.clone(),
-                item.bandwidth_limit,
+                *item.bandwidth_limit.lock().expect("bandwidth limit poisoned"),
             )
         };
         if !matches!(state, DownloadState::Stopped | DownloadState::Failed(_)) {

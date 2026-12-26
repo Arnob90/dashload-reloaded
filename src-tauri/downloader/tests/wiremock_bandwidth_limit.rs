@@ -147,6 +147,56 @@ async fn setup_limiter_mock_server(
     mock_server
 }
 
+#[tokio::test]
+async fn per_download_bandwidth_limit_can_be_changed_and_cleared_at_runtime() {
+    let server = setup_limiter_mock_server(8, 8, Duration::ZERO).await;
+    let manager = DownloadManager::new(reqwest::Client::new(), 10);
+    manager.set_bandwidth_limit(Some(900));
+    let path = std::env::temp_dir().join(format!(
+        "dynamic-limit-{}.bin",
+        uuid::Uuid::new_v4()
+    ));
+    let id = manager
+        .add_download(DownloadOptions::new(
+            server.uri() + "/test-file.bin",
+            path.clone(),
+        ))
+        .await
+        .unwrap();
+
+    manager.set_download_bandwidth_limit(&id, Some(300)).unwrap();
+    let item = manager.download_items.get(&id).unwrap();
+    assert_eq!(*item.bandwidth_limit.lock().unwrap(), Some(300));
+    assert_eq!(
+        item.bandwidth_limiter
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rate(),
+        300
+    );
+    drop(item);
+
+    manager.set_download_bandwidth_limit(&id, None).unwrap();
+    let item = manager.download_items.get(&id).unwrap();
+    assert_eq!(*item.bandwidth_limit.lock().unwrap(), None);
+    assert_eq!(
+        item.bandwidth_limiter
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .rate(),
+        900
+    );
+    drop(item);
+
+    assert!(manager.set_download_bandwidth_limit("missing", Some(1)).is_err());
+    let _ = manager.stop(&id).await;
+    let _ = tokio::fs::remove_file(path).await;
+}
+
 /// Builds a mock server serving exactly `size_bytes` bytes as one fast chunk
 /// (default, used by timing tests).
 async fn setup_limiter_mock_server_fast(size_bytes: u64) -> MockServer {

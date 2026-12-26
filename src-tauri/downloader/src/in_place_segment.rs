@@ -110,7 +110,7 @@ pub struct InPlaceSegment {
     /// Retry scheme for download
     pub retry_scheme: RetryScheme,
     /// Optional bandwidth limiter
-    pub bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
+    pub bandwidth_limiter: Arc<std::sync::Mutex<Option<Arc<BandwidthLimiter>>>>,
 }
 
 impl InPlaceSegment {
@@ -145,7 +145,7 @@ impl InPlaceSegment {
         command_reciever: watch::Receiver<SegmentCommand>,
         prev_state: DownloadState,
         retry_scheme: RetryScheme,
-        bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
+        bandwidth_limiter: Arc<std::sync::Mutex<Option<Arc<BandwidthLimiter>>>>,
     ) -> Result<(InPlaceSegment, watch::Receiver<DownloadStatus>), SegmentVerificationError> {
         let (sender, reciever) = watch::channel(DownloadStatus {
             total: InPlaceSegment::get_total_size(client.clone(), &given_data).await,
@@ -264,7 +264,12 @@ impl InPlaceSegment {
                 // interruptible by Pause/Stop so a throttled download
                 // responds to a pause promptly instead of sleeping until the
                 // next token refills.
-                if let Some(limiter) = &self.bandwidth_limiter {
+                let limiter = self
+                    .bandwidth_limiter
+                    .lock()
+                    .expect("bandwidth limiter poisoned")
+                    .clone();
+                if let Some(limiter) = limiter {
                     let (delay, acquired_rate) = limiter.acquire_with_rate(next_chunk.len()).await;
                     if let Some(delay) = delay {
                         // A Pause/Stop may have arrived between the entry check
