@@ -137,52 +137,28 @@ impl DownloadManager {
             .get(id)
             .ok_or(ManagerError::IdDoesNotExist)?;
         let requested = bytes_per_sec.filter(|rate| *rate > 0);
-        let previous = *item
-            .bandwidth_limit
-            .lock()
-            .expect("bandwidth limit poisoned");
-        let global = self.global_bandwidth_limiter();
-        let limiter = match requested {
-            Some(per_download) => {
-                let effective = match global.as_ref().map(|limiter| limiter.rate()) {
-                    Some(rate) if rate > 0 => rate.min(per_download),
-                    _ => per_download,
-                };
-                if previous.is_some() {
-                    let current = item
-                        .bandwidth_limiter
-                        .lock()
-                        .expect("bandwidth limiter poisoned")
-                        .as_ref()
-                        .expect("per-download limiter must be present")
-                        .clone();
-                    current.set_rate(effective);
-                    Some(current)
+        let mut slot = item.bandwidth_limiter.lock().expect("bandwidth limiter poisoned");
+        match requested {
+            Some(rate) => {
+                if let Some(current) = slot.as_ref() {
+                    current.set_rate(rate);
                 } else {
-                    Some(Arc::new(BandwidthLimiter::new(effective)))
+                    *slot = Some(Arc::new(BandwidthLimiter::new(rate)));
                 }
             }
             None => {
-                if previous.is_some()
-                    && let Some(current) = item
-                        .bandwidth_limiter
-                        .lock()
-                        .expect("bandwidth limiter poisoned")
-                        .as_ref()
-                {
-                    current.set_rate(global.as_ref().map_or(0, |limiter| limiter.rate()));
+                if let Some(current) = slot.as_ref() {
+                    // Wake any in-flight chunk waiting on the old per-download
+                    // cap after the user clears it.
+                    current.set_rate(0);
                 }
-                global
+                *slot = None;
             }
-        };
+        }
         *item
             .bandwidth_limit
             .lock()
             .expect("bandwidth limit poisoned") = requested;
-        *item
-            .bandwidth_limiter
-            .lock()
-            .expect("bandwidth limiter poisoned") = limiter;
         Ok(())
     }
 
@@ -271,15 +247,14 @@ impl DownloadManager {
                 DownloadState::Retrying { .. } => DownloadState::Paused,
                 other => other,
             };
-            let item =
-                DownloadItem::create_from_data(
-                    client.clone(),
-                    data,
-                    manager.poll_every.clone(),
-                    None, // reconstructed sessions have no global limiter
-                )
-                .await
-                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+            let item = DownloadItem::create_from_data(
+                client.clone(),
+                data,
+                manager.poll_every.clone(),
+                manager.global_bandwidth_limiter(),
+            )
+            .await
+            .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
             manager.download_items.insert(id.clone(), item.clone());
             let handle = tokio::spawn(async move {
                 let _ = item.start().await;

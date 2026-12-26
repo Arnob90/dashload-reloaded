@@ -178,9 +178,12 @@ export function ConfigMenu({ opened, onClose }: ConfigMenuProps) {
                                         />
 
                                         <NumberInput
-                                            label="Global Bandwidth Limit (KB/s)"
-                                            description="0 or empty for unlimited"
+                                            label="Global Download Limit (KiB/s)"
+                                            description="Combined limit across all downloads. 0 or empty means unlimited."
                                             min={0}
+                                            decimalScale={2}
+                                            allowNegative={false}
+                                            placeholder="Unlimited"
                                             value={
                                                 typeof draft.global_bandwidth_limit === "number"
                                                     ? draft.global_bandwidth_limit / 1024

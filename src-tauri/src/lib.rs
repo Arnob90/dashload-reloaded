@@ -69,6 +69,7 @@ pub fn run() {
                 }
             };
             let (config_tx, config_rx) = tokio::sync::watch::channel(cfg);
+            download_manager.set_bandwidth_limit(config_rx.borrow().global_bandwidth_limit);
             let handle_clone = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 events::start_server(handle_clone).await;

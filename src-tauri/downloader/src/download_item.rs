@@ -89,28 +89,12 @@ impl DownloadItem {
         // 2. Generate segment data definitions
         let segment_datas = download_data.segments;
         
-        // 3. Build the effective limiter for this download.
-        //    - Per-download limit wins over global only up to the global hard
-        //      ceiling: when both are set the download runs at min(global, per_download).
-        //    - A single bucket is shared by every segment of this download so
-        //      segments do not multiply throughput (4 x 500 B/s != 2000 B/s).
-        //    - `0` on either side means unlimited.
-        let bandwidth_limiter = match (download_data.bandwidth_limit, global_bandwidth_limiter.as_ref())
-        {
-            (Some(per_download), Some(global)) => {
-                let effective = match global.rate() {
-                    0 => per_download, // global unlimited -> per-download governs
-                    g if g <= per_download => g, // global is the tighter ceiling
-                    _ => per_download, // per-download is tighter
-                };
-                Some(Arc::new(crate::bandwidth_limiter::BandwidthLimiter::new(effective)))
-            }
-            (Some(per_download), None) => {
-                Some(Arc::new(crate::bandwidth_limiter::BandwidthLimiter::new(per_download)))
-            }
-            (None, Some(global)) => Some(global.clone()),
-            (None, None) => None,
-        };
+        // Keep the global bucket shared across all downloads and a separate
+        // bucket shared by this download's segments. Reserving from both
+        // enforces both caps without multiplying either by segment count.
+        let bandwidth_limiter = download_data.bandwidth_limit
+            .filter(|rate| *rate > 0)
+            .map(|rate| Arc::new(crate::bandwidth_limiter::BandwidthLimiter::new(rate)));
         
         // 4. Initialize InPlaceSegments and collect their receivers
         let bandwidth_limiter = Arc::new(std::sync::Mutex::new(bandwidth_limiter));
@@ -127,6 +111,7 @@ impl DownloadItem {
                 download_data.state.clone(),
                 download_data.retry_scheme.clone(),
                 bandwidth_limiter.clone(),
+                global_bandwidth_limiter.clone(),
             )
             .await?;
             segments.push(segment);

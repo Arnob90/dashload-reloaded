@@ -386,6 +386,7 @@ export const DownloadDataSchema = z.object({
     verifier: VerifierMaybeSchema,
     retry_scheme: RetrySchemeSchema,
     elapsed_ms: z.number(),
+    bandwidth_limit: z.number().nullable().optional(),
 })
 export type DownloadData = z.infer<typeof DownloadDataSchema>
 

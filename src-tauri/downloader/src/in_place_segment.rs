@@ -111,6 +111,8 @@ pub struct InPlaceSegment {
     pub retry_scheme: RetryScheme,
     /// Optional bandwidth limiter
     pub bandwidth_limiter: Arc<std::sync::Mutex<Option<Arc<BandwidthLimiter>>>>,
+    /// Manager-wide limiter shared across every active download.
+    pub global_bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
 }
 
 impl InPlaceSegment {
@@ -146,6 +148,7 @@ impl InPlaceSegment {
         prev_state: DownloadState,
         retry_scheme: RetryScheme,
         bandwidth_limiter: Arc<std::sync::Mutex<Option<Arc<BandwidthLimiter>>>>,
+        global_bandwidth_limiter: Option<Arc<BandwidthLimiter>>,
     ) -> Result<(InPlaceSegment, watch::Receiver<DownloadStatus>), SegmentVerificationError> {
         let (sender, reciever) = watch::channel(DownloadStatus {
             total: InPlaceSegment::get_total_size(client.clone(), &given_data).await,
@@ -160,6 +163,7 @@ impl InPlaceSegment {
             command_reciever,
             retry_scheme,
             bandwidth_limiter,
+            global_bandwidth_limiter,
         };
         Ok((required_segment, reciever))
     }
@@ -269,59 +273,50 @@ impl InPlaceSegment {
                     .lock()
                     .expect("bandwidth limiter poisoned")
                     .clone();
-                if let Some(limiter) = limiter {
+                let mut limiters = Vec::with_capacity(2);
+                if let Some(limiter) = limiter { limiters.push(limiter); }
+                if let Some(limiter) = self.global_bandwidth_limiter.clone() { limiters.push(limiter); }
+                let mut waits = Vec::new();
+                for limiter in limiters {
                     let (delay, acquired_rate) = limiter.acquire_with_rate(next_chunk.len()).await;
                     if let Some(delay) = delay {
-                        // A Pause/Stop may have arrived between the entry check
-                        // (in handle_stream) and now. Check the live command so
-                        // we respond immediately instead of sleeping.
-                        if matches!(
-                            *self.command_reciever.borrow(),
-                            SegmentCommand::Pause | SegmentCommand::Stop
-                        ) {
-                            let cmd = *self.command_reciever.borrow();
-                            return Ok(StreamChunkResult::Interrupted(cmd));
-                        }
-                        let mut cmd_rx = self.command_reciever.clone();
-                        let mut wait_until = tokio::time::Instant::now() + delay;
-                        let mut rate_for_wait = acquired_rate;
-                        const WAIT_SLICE: Duration = Duration::from_millis(50);
-                        loop {
-                            let remaining =
-                                wait_until.saturating_duration_since(tokio::time::Instant::now());
-                            if remaining.is_zero() {
-                                break;
-                            }
-                            let slice = remaining.min(WAIT_SLICE);
-                            tokio::select! {
-                                biased;
-                                _ = cmd_rx.changed() => {
-                                    let cmd = *cmd_rx.borrow();
-                                    if matches!(cmd, SegmentCommand::Pause | SegmentCommand::Stop) {
-                                        return Ok(StreamChunkResult::Interrupted(cmd));
-                                    }
+                        waits.push((limiter, tokio::time::Instant::now() + delay, acquired_rate));
+                    }
+                }
+                // Reserve from both buckets first, then wait for the slower
+                // reservation. Waiting serially would add their delays and
+                // throttle below min(global, per-download).
+                if !waits.is_empty() {
+                    if matches!(*self.command_reciever.borrow(), SegmentCommand::Pause | SegmentCommand::Stop) {
+                        return Ok(StreamChunkResult::Interrupted(*self.command_reciever.borrow()));
+                    }
+                    let mut cmd_rx = self.command_reciever.clone();
+                    const WAIT_SLICE: Duration = Duration::from_millis(50);
+                    loop {
+                        let now = tokio::time::Instant::now();
+                        if waits.iter().all(|(_, deadline, _)| *deadline <= now) { break; }
+                        let latest = waits.iter().map(|(_, deadline, _)| *deadline).max().unwrap();
+                        tokio::select! {
+                            biased;
+                            _ = cmd_rx.changed() => {
+                                let cmd = *cmd_rx.borrow();
+                                if matches!(cmd, SegmentCommand::Pause | SegmentCommand::Stop) {
+                                    return Ok(StreamChunkResult::Interrupted(cmd));
                                 }
-                                _ = tokio::time::sleep(slice) => {
+                            }
+                            _ = tokio::time::sleep(latest.saturating_duration_since(now).min(WAIT_SLICE)) => {
+                                let now = tokio::time::Instant::now();
+                                for (limiter, deadline, rate_for_wait) in &mut waits {
                                     let current_rate = limiter.rate();
-                                    if current_rate != rate_for_wait {
+                                    if current_rate != *rate_for_wait {
                                         if current_rate == 0 {
-                                            // Unlimited: release this already reserved chunk.
-                                            break;
+                                            *deadline = now;
+                                        } else {
+                                            let remaining = deadline.saturating_duration_since(now);
+                                            let remaining_bytes = remaining.as_secs_f64() * *rate_for_wait as f64;
+                                            *deadline = now + Duration::from_secs_f64(remaining_bytes / current_rate as f64);
                                         }
-
-                                        // `delay` represents this caller's reserved byte
-                                        // deficit. Rescale only the remaining deficit using
-                                        // the new rate; re-acquiring here would reserve the
-                                        // same chunk twice and distort the shared bucket.
-                                        let now = tokio::time::Instant::now();
-                                        let remaining = wait_until.saturating_duration_since(now);
-                                        let remaining_bytes = remaining.as_secs_f64()
-                                            * rate_for_wait as f64;
-                                        let adjusted = Duration::from_secs_f64(
-                                            remaining_bytes / current_rate as f64,
-                                        );
-                                        wait_until = now + adjusted;
-                                        rate_for_wait = current_rate;
+                                        *rate_for_wait = current_rate;
                                     }
                                 }
                             }
