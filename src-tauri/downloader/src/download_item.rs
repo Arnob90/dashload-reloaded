@@ -2,6 +2,7 @@ use crate::download_data::DownloadData;
 use crate::download_run_error::{DownloadRunError, FailureDetails};
 use crate::download_status::{DownloadState, DownloadStatus};
 use crate::in_place_segment::{InPlaceSegment, SegmentCommand};
+use crate::rate_limiter::BandwidthLimiter;
 use crate::verifier::{VerifierMaybe, VerifyError};
 use atomic_time::AtomicDuration;
 use futures::future::try_join_all;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs;
 use tokio::sync::watch;
+
 /// Options for download item creation.
 pub enum CreateOpts {
     Segmented { num_segments: u64, filesize: u64 },
@@ -49,6 +51,8 @@ pub struct DownloadItem {
     pub retry_scheme: crate::retry_scheme::RetryScheme,
     /// Time elapsed since the download started
     pub elapsed: AtomicDuration,
+    pub global_rate_limiter: BandwidthLimiter,
+    pub item_rate_limiter: BandwidthLimiter,
 }
 
 impl DownloadItem {
@@ -57,6 +61,7 @@ impl DownloadItem {
         client: reqwest::Client,
         mut download_data: DownloadData,
         polling_rate: Arc<AtomicDuration>,
+        global_rate_limiter: BandwidthLimiter,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         // 1. Pre-allocate target file on disk if filesize is known
         let file_exists = tokio::fs::metadata(&download_data.filepath).await.is_ok();
@@ -94,6 +99,8 @@ impl DownloadItem {
                 req_reciever,
                 download_data.state.clone(),
                 download_data.retry_scheme.clone(),
+                BandwidthLimiter::new(download_data.rate_limit),
+                global_rate_limiter.clone(),
             )
             .await?;
             segments.push(segment);
@@ -112,8 +119,13 @@ impl DownloadItem {
             verify_result_sender: sender,
             retry_scheme: download_data.retry_scheme,
             elapsed: AtomicDuration::new(Duration::from_millis(download_data.elapsed_ms)),
+            item_rate_limiter: BandwidthLimiter::new(download_data.rate_limit),
+            global_rate_limiter,
         });
         Ok(item)
+    }
+    pub fn set_item_rate_limit(&self, limit: Option<u64>) {
+        self.item_rate_limiter.set_limit(limit);
     }
     pub async fn verify(
         &self,
@@ -332,6 +344,7 @@ impl DownloadItem {
                 .elapsed
                 .load(std::sync::atomic::Ordering::SeqCst)
                 .as_millis() as u64,
+            rate_limit: self.item_rate_limiter.get_limit(),
         }
     }
 

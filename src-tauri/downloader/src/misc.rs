@@ -1,5 +1,4 @@
 use std::pin::Pin;
-
 /// **Deprecated**: `FutureVec` is obsolete. Use standard unboxed `Vec<impl Future>` with `join_all` instead.
 #[deprecated(
     note = "FutureVec is obsolete. Use standard unboxed Vec<impl Future> with join_all instead."

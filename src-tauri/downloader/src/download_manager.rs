@@ -6,6 +6,7 @@ use crate::download_run_error::{DownloadRunError, FailureDetails};
 use crate::download_status::DownloadState;
 use crate::download_status::DownloadStatus;
 use crate::info_getters;
+use crate::rate_limiter::BandwidthLimiter;
 use crate::request_headers::RequestHeaders;
 use crate::retry_scheme::RetryScheme;
 use crate::segmented_verifier::SegmentVerificationError;
@@ -60,6 +61,7 @@ pub struct DownloadManager {
     pub runner_handles: DashMap<String, tokio::task::JoinHandle<()>>,
     /// Per-download operation locks serializing stop/resume/retry transitions.
     op_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    pub global_rate_limiter: BandwidthLimiter,
 }
 
 impl DownloadManager {
@@ -76,14 +78,39 @@ impl DownloadManager {
     /// # Arguments
     /// * `client` - The `reqwest::Client` instance to use for network operations.
     /// * `poll_every_ms` - How often in milliseconds progress and status are updated/polled.
-    pub fn new(client: reqwest::Client, poll_every_ms: u64) -> Self {
+    pub fn new(
+        client: reqwest::Client,
+        poll_every_ms: u64,
+        global_rate_limiter: BandwidthLimiter,
+    ) -> Self {
         Self {
             download_items: DashMap::new(),
             poll_every: Arc::new(AtomicDuration::from(Duration::from_millis(poll_every_ms))),
             client,
             runner_handles: DashMap::new(),
             op_locks: DashMap::new(),
+            global_rate_limiter,
         }
+    }
+
+    pub fn set_global_rate_limit(&self, bytes_per_sec: Option<u64>) {
+        self.global_rate_limiter.set_limit(bytes_per_sec);
+    }
+
+    pub fn set_item_rate_limit(
+        &self,
+        id: &str,
+        bytes_per_sec: Option<u64>,
+    ) -> Result<(), ManagerError> {
+        let item = self
+            .download_items
+            .get(id)
+            .ok_or(ManagerError::IdDoesNotExist)?;
+        item.set_item_rate_limit(bytes_per_sec);
+        Ok(())
+    }
+    pub fn set_global_rate_limit_for_segment(&self, bytes_per_sec: Option<u64>) {
+        self.global_rate_limiter.set_limit(bytes_per_sec);
     }
 
     /// Sets the polling interval atomically. All active segments pick up the
@@ -109,16 +136,22 @@ impl DownloadManager {
         poll_every_ms: u64,
         datas: HashMap<String, DownloadData>,
     ) -> Result<DownloadManager, ManagerError> {
-        let manager = DownloadManager::new(client.clone(), poll_every_ms);
+        let global_rate_limiter = BandwidthLimiter::unlimited();
+        let manager =
+            DownloadManager::new(client.clone(), poll_every_ms, global_rate_limiter.clone());
         for (id, mut data) in datas.into_iter() {
             data.state = match data.state {
                 DownloadState::Retrying { .. } => DownloadState::Paused,
                 other => other,
             };
-            let item =
-                DownloadItem::create_from_data(client.clone(), data, manager.poll_every.clone())
-                    .await
-                    .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+            let item = DownloadItem::create_from_data(
+                client.clone(),
+                data.clone(),
+                manager.poll_every.clone(),
+                global_rate_limiter.clone(),
+            )
+            .await
+            .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
             manager.download_items.insert(id.clone(), item.clone());
             let handle = tokio::spawn(async move {
                 let _ = item.start().await;
@@ -216,10 +249,14 @@ impl DownloadManager {
             )
             .await?;
         // 2. Construct the DownloadItem
-        let item =
-            DownloadItem::create_from_data(self.client.clone(), data, self.poll_every.clone())
-                .await
-                .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
+        let item = DownloadItem::create_from_data(
+            self.client.clone(),
+            data,
+            self.poll_every.clone(),
+            self.global_rate_limiter.clone(),
+        )
+        .await
+        .map_err(|e| ManagerError::DownloadCreationError(e.to_string()))?;
 
         self.download_items.insert(id.clone(), item.clone());
 
@@ -261,10 +298,14 @@ impl DownloadManager {
             download_speed: 0.0,
         };
         eprintln!("I am here 2");
-        let new_item =
-            DownloadItem::create_from_data(self.client.clone(), item_data, self.poll_every.clone())
-                .await
-                .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
+        let new_item = DownloadItem::create_from_data(
+            self.client.clone(),
+            item_data,
+            self.poll_every.clone(),
+            self.global_rate_limiter.clone(),
+        )
+        .await
+        .map_err(|e| ManagerError::OperationFailed(e.to_string()))?;
         let item_clone = new_item.clone();
         let handle = tokio::spawn(async move {
             let _ = item_clone.start().await;

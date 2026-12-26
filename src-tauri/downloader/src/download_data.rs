@@ -24,6 +24,8 @@ pub struct DownloadData {
     pub retry_scheme: crate::retry_scheme::RetryScheme,
     /// Time elapsed since the download started
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub rate_limit: Option<u64>,
 }
 
 #[cfg(test)]

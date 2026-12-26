@@ -84,6 +84,7 @@ impl DownloadDataFactory {
             verifier,
             retry_scheme,
             elapsed_ms: 0,
+            rate_limit: None,
         }
     }
 
@@ -112,6 +113,7 @@ impl DownloadDataFactory {
             verifier,
             retry_scheme,
             elapsed_ms: 0,
+            rate_limit: None,
         }
     }
 

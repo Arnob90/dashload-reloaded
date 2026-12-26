@@ -1,6 +1,7 @@
 use crate::download_run_error::{DownloadRunError, FailureDetails};
 use crate::download_status::{DownloadState, DownloadStatus};
 use crate::info_getters::get_filesize;
+use crate::rate_limiter::BandwidthLimiter;
 use crate::request_headers::RequestHeaders;
 use crate::retry_scheme::RetryScheme;
 use crate::segmented_verifier::SegmentVerificationError;
@@ -108,6 +109,8 @@ pub struct InPlaceSegment {
     pub command_reciever: watch::Receiver<SegmentCommand>,
     /// Retry scheme for download
     pub retry_scheme: RetryScheme,
+    pub item_rate_limiter: BandwidthLimiter,
+    pub global_rate_limiter: BandwidthLimiter,
 }
 
 impl InPlaceSegment {
@@ -142,6 +145,8 @@ impl InPlaceSegment {
         command_reciever: watch::Receiver<SegmentCommand>,
         prev_state: DownloadState,
         retry_scheme: RetryScheme,
+        item_rate_limiter: BandwidthLimiter,
+        global_rate_limiter: BandwidthLimiter,
     ) -> Result<(InPlaceSegment, watch::Receiver<DownloadStatus>), SegmentVerificationError> {
         let (sender, reciever) = watch::channel(DownloadStatus {
             total: InPlaceSegment::get_total_size(client.clone(), &given_data).await,
@@ -155,6 +160,8 @@ impl InPlaceSegment {
             polling_rate,
             command_reciever,
             retry_scheme,
+            item_rate_limiter,
+            global_rate_limiter,
         };
         Ok((required_segment, reciever))
     }
@@ -201,8 +208,40 @@ impl InPlaceSegment {
 
         res
     }
-    /// Reads chunks from an active HTTP response and writes them to disk.
-    /// If an idle timeout or connection drop occurs, returns an Err so the caller can reconnect.
+    /// Awaits `fut`, returning `Err(cmd)` immediately if a Pause/Stop command is
+    /// already pending or arrives while waiting.
+    async fn run_unless_interrupt<F, T>(&self, fut: F) -> Result<T, SegmentCommand>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let mut cmd_rx = self.command_reciever.clone();
+        let current = *cmd_rx.borrow(); // copy & drop watch::Ref before any .await
+        if current != SegmentCommand::Nothing {
+            return Err(current);
+        }
+
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                biased;
+                changed = cmd_rx.changed() => {
+                    match changed {
+                        Ok(()) => {
+                            let cmd = *cmd_rx.borrow();
+                            if cmd != SegmentCommand::Nothing {
+                                return Err(cmd);
+                            }
+                        }
+                        Err(_) => {
+                            // Command sender dropped; finish awaiting `fut`.
+                            return Ok((&mut fut).await);
+                        }
+                    }
+                }
+                val = &mut fut => return Ok(val),
+            }
+        }
+    }
     async fn stream_chunks(
         &self,
         res: &mut reqwest::Response,
@@ -217,64 +256,53 @@ impl InPlaceSegment {
         let mut last_downloaded = *downloaded;
 
         loop {
-            // Apply idle timeout between chunks
-            let next_chunk_or_timeout =
-                tokio::time::timeout(chunk_wait_timeout, self.get_next_chunk_or_cancel(res)).await;
-
-            let next_chunk_maybe = match next_chunk_or_timeout {
-                // Read succeeded
-                Ok(Ok(NextChunkMaybe::Chunk(chunk))) => {
-                    if let Some(ref chunk) = chunk
-                        && !chunk.is_empty()
-                    {
-                        *attempts = 0; // Reset attempts on successful read
-                    }
-                    eprintln!(
-                        "Read {} bytes from stream",
-                        chunk.as_ref().map_or(0, |c| c.len())
-                    );
-                    chunk
-                }
-
-                // User clicked Pause or Stop
-                Ok(Ok(NextChunkMaybe::Interrupted(cmd))) => {
-                    return Ok(StreamChunkResult::Interrupted(cmd));
-                }
-
-                // Read timed out (no data for 10s)
-                Err(_) => {
+            let next_chunk_maybe = match self
+                .run_unless_interrupt(tokio::time::timeout(chunk_wait_timeout, res.chunk()))
+                .await
+            {
+                Err(cmd) => return Ok(StreamChunkResult::Interrupted(cmd)),
+                Ok(Err(_)) => {
                     return Err(DownloadRunError::TimeoutError {
                         secs: chunk_wait_timeout.as_secs(),
                     });
                 }
-
-                // Socket error / connection reset
-                Ok(Err(e)) => {
-                    return Err(e);
-                }
+                Ok(Ok(chunk_res)) => chunk_res?,
             };
 
-            if let Some(next_chunk) = next_chunk_maybe {
-                let chunk_size = next_chunk.len() as u64;
-                file.write_all(&next_chunk).await?;
-                *downloaded += chunk_size;
-
-                if last_update.elapsed() >= polling_time {
-                    let elapsed = last_update.elapsed();
-                    let speed = calculate_speed(*downloaded - last_downloaded, elapsed);
-                    let _ = self.sender.send(DownloadStatus {
-                        downloaded: *downloaded,
-                        total: total_size,
-                        state: DownloadState::Running {
-                            download_speed: speed,
-                        },
-                    });
-                    last_update = Instant::now();
-                    last_downloaded = *downloaded;
-                }
-            } else {
-                // Server closed the stream cleanly (EOF)
+            let Some(next_chunk) = next_chunk_maybe else {
                 return Ok(StreamChunkResult::Finished);
+            };
+            if next_chunk.is_empty() {
+                continue;
+            }
+
+            *attempts = 0;
+            let chunk_size = next_chunk.len() as u64;
+            file.write_all(&next_chunk).await?;
+            *downloaded += chunk_size;
+
+            if let Err(cmd) = self
+                .run_unless_interrupt(async {
+                    self.item_rate_limiter.acquire(chunk_size as usize).await;
+                    self.global_rate_limiter.acquire(chunk_size as usize).await;
+                })
+                .await
+            {
+                return Ok(StreamChunkResult::Interrupted(cmd));
+            }
+
+            if last_update.elapsed() >= polling_time {
+                let elapsed = last_update.elapsed();
+                let speed = calculate_speed(*downloaded - last_downloaded, elapsed);
+                let _ = self.sender.send(DownloadStatus {
+                    downloaded: *downloaded,
+                    total: total_size,
+                    state: DownloadState::Running {
+                        download_speed: speed,
+                    },
+                });
+                last_update = Instant::now();
+                last_downloaded = *downloaded;
             }
         }
     }
