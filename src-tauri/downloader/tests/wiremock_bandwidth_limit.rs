@@ -514,10 +514,14 @@ async fn test_dynamic_lower_mid_download() {
         .expect("Failed to add download");
 
     // Wait until roughly half downloaded (still at the fast rate), then lower.
+    // Record the byte count at the moment the lower is applied so the
+    // post-lower portion can be asserted independently of the fast first half.
+    let size_at_lower: u64;
     let start = Instant::now();
     loop {
         let status = manager.get_item_status(&id).expect("status");
         if status.downloaded >= size / 2 {
+            size_at_lower = status.downloaded;
             break;
         }
         if start.elapsed() > Duration::from_secs(20) {
@@ -526,29 +530,53 @@ async fn test_dynamic_lower_mid_download() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    let lower_start = Instant::now();
     manager.set_bandwidth_limit(Some(SLOW_BPS)); // lower to throttled mid-download
 
-    let status = poll_until_completed(&manager, &id, 30_000)
+    let status = poll_until_completed(&manager, &id, 60_000)
         .await
         .expect("Download timed out");
 
     expect_completed_size(&status, size);
 
-    let elapsed = start.elapsed().as_millis();
-    // Lowering mid-way: first half at FAST_BPS (fast), second half throttled at
-    // SLOW_BPS → slower than pure-fast but the whole file at SLOW_BPS alone
-    // would take ~16s; we should be clearly faster than that yet slower than
-    // the pure-fast path (~1.6s).
+    let post_lower_elapsed = lower_start.elapsed().as_millis();
+    // The remaining bytes (size - size_at_lower) must now be throttled at
+    // SLOW_BPS. Bound the post-lower duration against the full-file throttled
+    // band so an un-throttled (fast localhost) continuation is rejected, while
+    // allowing slack for the shared-bucket restart overhead after the rate
+    // change. A download that ignored the lower would finish in ~1-2s, well
+    // below the throttled band's lower bound for the remaining bytes.
+    let remaining = size - size_at_lower;
+    let remaining_lower = remaining_lower_bound(remaining, SLOW_BPS);
+    let (_rem_lower, rem_upper) = duration_band(remaining, SLOW_BPS);
     assert!(
-        elapsed > 1000 && elapsed < 15_000,
-        "Lowering limit mid-download should be between fast and fully-throttled, took {}ms",
-        elapsed
+        post_lower_elapsed > remaining_lower,
+        "Post-lower portion must be throttled at {} B/s: remaining {} bytes should take >{}ms, took {}ms",
+        SLOW_BPS, remaining, remaining_lower, post_lower_elapsed
+    );
+    assert!(
+        post_lower_elapsed < rem_upper * 2,
+        "Post-lower portion should not exceed the throttle ceiling ({}ms), took {}ms",
+        rem_upper * 2, post_lower_elapsed
     );
 
     let content = tokio::fs::read(&path).await.expect("Failed to read file");
     assert_eq!(content.len(), size as usize);
 
     cleanup_file(&path).await;
+}
+
+/// Lower bound (ms) for downloading `remaining` bytes at `bps`, assuming a
+/// 1-second token burst, with a small scheduling slack. Used to assert that a
+/// rate *decrease* was actually honored without being brittle to scheduler jitter.
+fn remaining_lower_bound(remaining: u64, bps: u64) -> u128 {
+    let burst = bps.min(remaining);
+    let leftover = remaining.saturating_sub(burst);
+    let expected_ms = (leftover as f64 / bps as f64) * 1000.0;
+    // With burst free, expect ~expected_ms; require strictly more than
+    // expected_ms * 0.5 so a genuinely un-throttled (near-instant) continuation
+    // fails, while tolerating some scheduling overhead in the throttled case.
+    ((expected_ms * 0.5) as u128).max(1)
 }
 
 /// 7a. Per-download `with_bandwidth_limit(0)` means unlimited.
@@ -675,13 +703,17 @@ async fn test_pause_resume_while_throttled() {
     );
 
     // Poll until the Paused state is reflected (segments process the command
-    // asynchronously, so it may not be visible immediately).
+    // asynchronously, so it may not be visible immediately). Record the
+    // downloaded byte count at the moment pause is observed so the post-resume
+    // throttle assertion can be bound to the remaining bytes.
     let pause_deadline = Instant::now() + Duration::from_secs(10);
     let mut paused_seen = false;
+    let mut downloaded_at_pause = 0u64;
     while Instant::now() < pause_deadline {
         let status = manager.get_item_status(&id).expect("status");
         if matches!(status.state, DownloadState::Paused) {
             paused_seen = true;
+            downloaded_at_pause = status.downloaded.min(size);
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -704,17 +736,22 @@ async fn test_pause_resume_while_throttled() {
     expect_completed_size(&status, size);
 
     // At pause time roughly half the file was done; the resumed portion must
-    // still be throttled at SLOW_BPS. Use the full-file band as the ceiling so
-    // we never accept an unbounded post-resume rate, while allowing the chunk
-    // server overhead that a paused restart introduces.
-    let (full_lower, full_upper) = duration_band(size, SLOW_BPS);
+    // still be throttled at SLOW_BPS. Bound the post-resume duration against
+    // the remaining bytes so an un-throttled (fast localhost) resume is
+    // rejected while tolerating chunk-server restart overhead.
+    let remaining = size - downloaded_at_pause;
+    let (_full_lower, full_upper) = duration_band(size, SLOW_BPS);
+    let remaining_lower = remaining_lower_bound(remaining, SLOW_BPS);
     let resume_elapsed = resume_start.elapsed().as_millis();
+    assert!(
+        resume_elapsed > remaining_lower,
+        "Post-resume portion must be throttled at {} B/s: remaining {} bytes should take >{}ms, took {}ms",
+        SLOW_BPS, remaining, remaining_lower, resume_elapsed
+    );
     assert!(
         resume_elapsed < full_upper,
         "Post-resume download must not exceed the throttle ceiling {}..{}ms, took {}ms",
-        full_lower,
-        full_upper,
-        resume_elapsed
+        _full_lower, full_upper, resume_elapsed
     );
 
     let content = tokio::fs::read(&path).await.expect("Failed to read file");

@@ -1,6 +1,6 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::{Duration, Instant};
 
 struct LimiterState {
@@ -49,7 +49,8 @@ impl BandwidthLimiter {
 
     /// Updates the rate at runtime. `0` means unlimited. Takes effect on the
     /// very next [`acquire`](Self::acquire) call for every sharer and
-    /// immediately shortens any already-started in-flight wait.
+    /// active waiters adjust their remaining wait when they next check the
+    /// configured rate.
     pub fn set_rate(&self, bytes_per_sec: u64) {
         self.max_bytes_per_sec
             .store(bytes_per_sec, Ordering::Relaxed);
@@ -83,12 +84,19 @@ impl BandwidthLimiter {
     /// Returns `None` when the transfer is unlimited or when enough tokens are
     /// already available (write may proceed immediately).
     pub async fn acquire(&self, bytes: usize) -> Option<Duration> {
+        self.acquire_with_rate(bytes).await.0
+    }
+
+    /// Like [`acquire`](Self::acquire), also returns the rate used to compute
+    /// the reservation. Callers that wait outside the limiter need this to
+    /// adjust an in-flight reservation when the rate changes concurrently.
+    pub async fn acquire_with_rate(&self, bytes: usize) -> (Option<Duration>, u64) {
+        let mut state = self.state.lock().expect("bandwidth limiter state poisoned");
         let max_rate = self.max_bytes_per_sec.load(Ordering::Relaxed);
         if max_rate == 0 || bytes == 0 {
-            return None; // unlimited
+            return (None, max_rate); // unlimited
         }
 
-        let mut state = self.state.lock().expect("bandwidth limiter state poisoned");
         let now = Instant::now();
 
         // Handle rate change since last acquire.
@@ -117,17 +125,15 @@ impl BandwidthLimiter {
             Some(Duration::from_secs_f64(deficit / current_rate))
         };
         state.pending_wait = delay.clone();
-        delay
+        (delay, max_rate)
     }
 
-    /// Returns how long an in-flight [`acquire`] is currently scheduled to
-    /// sleep, `None` if no wait is pending. Callers re-evaluate this during
-    /// their sleep so that an increased rate shortens the wait promptly.
+    /// Returns the most recently calculated wait duration, or `None` if the
+    /// most recent reservation did not need to wait. This value is shared by
+    /// all callers; it does not identify or track any caller's individual
+    /// outstanding wait.
     pub fn pending_wait(&self) -> Option<Duration> {
-        self.state
-            .lock()
-            .ok()
-            .and_then(|s| s.pending_wait.clone())
+        self.state.lock().ok().and_then(|s| s.pending_wait.clone())
     }
 }
 

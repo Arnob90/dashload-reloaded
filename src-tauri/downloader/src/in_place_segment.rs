@@ -265,7 +265,8 @@ impl InPlaceSegment {
                 // responds to a pause promptly instead of sleeping until the
                 // next token refills.
                 if let Some(limiter) = &self.bandwidth_limiter {
-                    if let Some(mut delay) = limiter.acquire(next_chunk.len()).await {
+                    let (delay, acquired_rate) = limiter.acquire_with_rate(next_chunk.len()).await;
+                    if let Some(delay) = delay {
                         // A Pause/Stop may have arrived between the entry check
                         // (in handle_stream) and now. Check the live command so
                         // we respond immediately instead of sleeping.
@@ -277,13 +278,12 @@ impl InPlaceSegment {
                             return Ok(StreamChunkResult::Interrupted(cmd));
                         }
                         let mut cmd_rx = self.command_reciever.clone();
-                        // Re-evaluate the in-flight wait so that a rate
-                        // increase mid-sleep shortens it promptly instead of
-                        // blocking until the full original delay elapses.
                         let mut wait_until = tokio::time::Instant::now() + delay;
+                        let mut rate_for_wait = acquired_rate;
                         const WAIT_SLICE: Duration = Duration::from_millis(50);
                         loop {
-                            let remaining = wait_until.saturating_duration_since(tokio::time::Instant::now());
+                            let remaining =
+                                wait_until.saturating_duration_since(tokio::time::Instant::now());
                             if remaining.is_zero() {
                                 break;
                             }
@@ -295,28 +295,28 @@ impl InPlaceSegment {
                                     if matches!(cmd, SegmentCommand::Pause | SegmentCommand::Stop) {
                                         return Ok(StreamChunkResult::Interrupted(cmd));
                                     }
-                                    // A transient/no-op command: continue waiting.
                                 }
                                 _ = tokio::time::sleep(slice) => {
-                                    // Slice elapsed; re-check whether the
-                                    // limiter's rate changed and the wait can
-                                    // be shortened. Otherwise loop to wait
-                                    // the remaining time.
-                                    match limiter.pending_wait() {
-                                        Some(new_wait) if new_wait < delay => {
-                                            wait_until =
-                                                tokio::time::Instant::now() + new_wait;
-                                            delay = new_wait;
-                                            if new_wait.is_zero() {
-                                                break;
-                                            }
-                                            continue;
-                                        }
-                                        None => {
-                                            // Rate set to unlimited: proceed now.
+                                    let current_rate = limiter.rate();
+                                    if current_rate != rate_for_wait {
+                                        if current_rate == 0 {
+                                            // Unlimited: release this already reserved chunk.
                                             break;
                                         }
-                                        _ => continue,
+
+                                        // `delay` represents this caller's reserved byte
+                                        // deficit. Rescale only the remaining deficit using
+                                        // the new rate; re-acquiring here would reserve the
+                                        // same chunk twice and distort the shared bucket.
+                                        let now = tokio::time::Instant::now();
+                                        let remaining = wait_until.saturating_duration_since(now);
+                                        let remaining_bytes = remaining.as_secs_f64()
+                                            * rate_for_wait as f64;
+                                        let adjusted = Duration::from_secs_f64(
+                                            remaining_bytes / current_rate as f64,
+                                        );
+                                        wait_until = now + adjusted;
+                                        rate_for_wait = current_rate;
                                     }
                                 }
                             }
