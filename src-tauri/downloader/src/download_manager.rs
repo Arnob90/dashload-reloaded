@@ -13,7 +13,7 @@ use crate::segmented_verifier::verify_segmented;
 use crate::serialization_error::DataSerializationError;
 use crate::bandwidth_limiter::BandwidthLimiter;
 use crate::verifier::{VerifierMaybe, VerifyError};
-use atomic_time::AtomicDuration;
+use atomic_time::{AtomicDuration, Ordering};
 use dashmap::DashMap;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -95,6 +95,13 @@ impl DownloadManager {
                 BandwidthLimiter::new(0),
             )))),
         }
+    }
+
+    /// Sets the polling interval atomically. All active segments pick up the
+    /// new rate on their next progress tick.
+    pub fn set_poll_every(&self, poll_every_ms: u64) {
+        self.poll_every
+            .store(Duration::from_millis(poll_every_ms), Ordering::SeqCst);
     }
 
     /// Sets a global bandwidth limit for all active downloads.
