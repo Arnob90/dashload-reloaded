@@ -137,10 +137,10 @@ impl DownloadManager {
             .get(id)
             .ok_or(ManagerError::IdDoesNotExist)?;
         let requested = bytes_per_sec.filter(|rate| *rate > 0);
-        *item
+        let previous = *item
             .bandwidth_limit
             .lock()
-            .expect("bandwidth limit poisoned") = requested;
+            .expect("bandwidth limit poisoned");
         let global = self.global_bandwidth_limiter();
         let limiter = match requested {
             Some(per_download) => {
@@ -148,10 +148,37 @@ impl DownloadManager {
                     Some(rate) if rate > 0 => rate.min(per_download),
                     _ => per_download,
                 };
-                Some(Arc::new(BandwidthLimiter::new(effective)))
+                if previous.is_some() {
+                    let current = item
+                        .bandwidth_limiter
+                        .lock()
+                        .expect("bandwidth limiter poisoned")
+                        .as_ref()
+                        .expect("per-download limiter must be present")
+                        .clone();
+                    current.set_rate(effective);
+                    Some(current)
+                } else {
+                    Some(Arc::new(BandwidthLimiter::new(effective)))
+                }
             }
-            None => global,
+            None => {
+                if previous.is_some()
+                    && let Some(current) = item
+                        .bandwidth_limiter
+                        .lock()
+                        .expect("bandwidth limiter poisoned")
+                        .as_ref()
+                {
+                    current.set_rate(global.as_ref().map_or(0, |limiter| limiter.rate()));
+                }
+                global
+            }
         };
+        *item
+            .bandwidth_limit
+            .lock()
+            .expect("bandwidth limit poisoned") = requested;
         *item
             .bandwidth_limiter
             .lock()

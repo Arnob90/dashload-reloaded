@@ -147,54 +147,105 @@ async fn setup_limiter_mock_server(
     mock_server
 }
 
+/// Public API walkthrough for changing a per-download limit while transfers
+/// are running. The first download is slowed, a separate download stays fast,
+/// then clearing the cap lets the first download finish promptly.
 #[tokio::test]
 async fn per_download_bandwidth_limit_can_be_changed_and_cleared_at_runtime() {
-    let server = setup_limiter_mock_server(8, 8, Duration::ZERO).await;
-    let manager = DownloadManager::new(reqwest::Client::new(), 10);
-    manager.set_bandwidth_limit(Some(900));
-    let path = std::env::temp_dir().join(format!(
-        "dynamic-limit-{}.bin",
-        uuid::Uuid::new_v4()
-    ));
-    let id = manager
-        .add_download(DownloadOptions::new(
-            server.uri() + "/test-file.bin",
-            path.clone(),
-        ))
+    let size = 16_384u64;
+    let server = setup_limiter_mock_server_fast(size).await;
+    let manager = DownloadManager::new(reqwest::Client::new(), 20);
+    let limited_path = temp_filepath("bw_dynamic_per_download_limited");
+    let unaffected_path = temp_filepath("bw_dynamic_per_download_unaffected");
+
+    // Start one download with its own cap so its segments share one bucket.
+    let limited_id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", server.uri()),
+                limited_path.clone(),
+            )
+            .with_segments(4)
+            .with_bandwidth_limit(FAST_BPS)
+            .with_retry(default_retry_scheme()),
+        )
         .await
-        .unwrap();
+        .expect("Failed to add limited download");
 
-    manager.set_download_bandwidth_limit(&id, Some(300)).unwrap();
-    let item = manager.download_items.get(&id).unwrap();
-    assert_eq!(*item.bandwidth_limit.lock().unwrap(), Some(300));
-    assert_eq!(
-        item.bandwidth_limiter
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .rate(),
-        300
+    // Let the download make progress first, so the setter below changes a
+    // genuinely active transfer rather than just its initial configuration.
+    let start = Instant::now();
+    let bytes_at_lower: u64 = loop {
+        let status = manager.get_item_status(&limited_id).expect("status");
+        if status.downloaded >= size / 2 {
+            break status.downloaded;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "download did not progress");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+
+    // UI action: lower only this download to 500 bytes/sec while it is running.
+    manager
+        .set_download_bandwidth_limit(&limited_id, Some(500))
+        .expect("Failed to lower per-download limit");
+
+    // A second download has no per-download cap. It should complete quickly,
+    // while the first one remains visibly throttled.
+    let unaffected_id = manager
+        .add_download(
+            DownloadOptions::new(
+                format!("{}/test-file.bin", server.uri()),
+                unaffected_path.clone(),
+            )
+            .with_segments(4)
+            .with_retry(default_retry_scheme()),
+        )
+        .await
+        .expect("Failed to add unaffected download");
+    let unaffected_start = Instant::now();
+    let unaffected_status = poll_until_completed(&manager, &unaffected_id, 3_000)
+        .await
+        .expect("Unaffected download timed out");
+    expect_completed_size(&unaffected_status, size);
+    assert!(
+        unaffected_start.elapsed() < Duration::from_secs(2),
+        "setting one download's cap must not throttle another download"
     );
-    drop(item);
 
-    manager.set_download_bandwidth_limit(&id, None).unwrap();
-    let item = manager.download_items.get(&id).unwrap();
-    assert_eq!(*item.bandwidth_limit.lock().unwrap(), None);
-    assert_eq!(
-        item.bandwidth_limiter
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .rate(),
-        900
+    // At 500 B/s the remaining half should still be in progress after two
+    // seconds. This catches implementations that only update saved metadata.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let limited_status = manager.get_item_status(&limited_id).expect("status");
+    assert!(
+        matches!(limited_status.state, DownloadState::Running { .. })
+            && limited_status.downloaded < size,
+        "lowered per-download limit should hold the active transfer back: {:?}",
+        limited_status
     );
-    drop(item);
 
-    assert!(manager.set_download_bandwidth_limit("missing", Some(1)).is_err());
-    let _ = manager.stop(&id).await;
-    let _ = tokio::fs::remove_file(path).await;
+    // UI action: clear the custom cap. The manager's default global setting is
+    // unlimited, so the active download should resume at full speed.
+    manager
+        .set_download_bandwidth_limit(&limited_id, None)
+        .expect("Failed to clear per-download limit");
+    let resumed_at = Instant::now();
+    let limited_status = poll_until_completed(&manager, &limited_id, 5_000)
+        .await
+        .expect("Download did not resume after clearing its limit");
+    expect_completed_size(&limited_status, size);
+    assert!(
+        resumed_at.elapsed() < Duration::from_secs(3),
+        "clearing the cap should release active limiter waits promptly"
+    );
+
+    assert!(manager
+        .set_download_bandwidth_limit("missing", Some(1))
+        .is_err());
+    assert!(bytes_at_lower >= size / 2);
+    assert_eq!(tokio::fs::read(&limited_path).await.unwrap(), expected_payload(size));
+    assert_eq!(tokio::fs::read(&unaffected_path).await.unwrap(), expected_payload(size));
+    cleanup_file(&limited_path).await;
+    cleanup_file(&unaffected_path).await;
 }
 
 /// Builds a mock server serving exactly `size_bytes` bytes as one fast chunk
