@@ -22,7 +22,11 @@ async fn test_alpine_download_and_verify_sha256() {
 
     let client = reqwest::Client::new();
     let poll_every_ms = 200;
-    let download_manager = DownloadManager::new(client.clone(), poll_every_ms);
+    let download_manager = DownloadManager::new(
+        client.clone(),
+        poll_every_ms,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
 
     // 1. Fetch official expected SHA256 checksum string from Alpine CDN
     let sha256_response = client

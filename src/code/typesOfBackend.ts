@@ -56,6 +56,7 @@ export const ConfigSchema = z.object({
     retry_scheme: RetrySchemeSchema,
     request_headers: RequestHeadersSchema,
     polling_rate_ms: z.number(),
+    global_rate_limit: z.number().nullable(),
 });
 export type Config = z.infer<typeof ConfigSchema>;
 
@@ -384,6 +385,7 @@ export const DownloadDataSchema = z.object({
     verifier: VerifierMaybeSchema,
     retry_scheme: RetrySchemeSchema,
     elapsed_ms: z.number(),
+    rate_limit: z.number().nullable(),
 })
 export type DownloadData = z.infer<typeof DownloadDataSchema>
 

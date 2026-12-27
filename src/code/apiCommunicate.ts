@@ -32,6 +32,14 @@ export async function setConfigFile(config: Config): Promise<void> {
     await invoke("set_config_file", { config: parsed });
 }
 
+export async function setPerDownloadRateLimit(id: string, limit: number | null): Promise<void> {
+    try {
+        await invoke("set_per_download_rate_limit", { id, limit });
+    } catch (err) {
+        throw ManagerApiErrorSchema.parse(err);
+    }
+}
+
 export async function addDownload(opts: DownloadOptions): Promise<string> {
     try {
         const parsed = await DownloadOptionsSchema.parseAsync(opts)

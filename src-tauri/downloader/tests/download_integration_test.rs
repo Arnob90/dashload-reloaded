@@ -12,7 +12,11 @@ use std::time::Duration;
 async fn test_download() {
     let update_rate_ms: u64 = 400;
     let client = reqwest::Client::new();
-    let download_manager = DownloadManager::new(client.clone(), update_rate_ms);
+    let download_manager = DownloadManager::new(
+        client.clone(),
+        update_rate_ms,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
 
     let download_link =
         "https://mirror.xeonbd.com/linuxmint.com/stable/22.2/linuxmint-22.2-xfce-64bit.iso";

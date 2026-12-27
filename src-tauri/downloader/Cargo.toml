@@ -28,6 +28,7 @@ atomic-time = { version = "1.0.0", features = ["serde"] }
 jiff = { version = "0.2.43", features = ["serde"] }
 unicode-normalization = "0.1.26"
 percent-encoding = "2.3.2"
+governor = "0.10.4"
 
 [dev-dependencies]
 test-log = "0.2.18"

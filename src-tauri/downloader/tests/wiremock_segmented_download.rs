@@ -4,14 +4,11 @@ use dashload_downloader::download_options::DownloadOptions;
 use dashload_downloader::{
     download_manager::DownloadManager,
     download_run_error::DownloadRunError,
-    download_status::{DownloadState, DownloadStatus},
-    request_headers::RequestHeaders,
+    download_status::DownloadState,
     verifier::{HashAlgo, VerifierMaybe},
 };
-use std::path::PathBuf;
-use std::time::Duration;
-use wiremock::MockServer;
 
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
@@ -20,7 +17,11 @@ use wiremock_helpers::*;
 async fn test_segmented_download_completes() {
     let mock_server = setup_segmented_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_segmented");
 
     let id = manager
@@ -58,7 +59,11 @@ async fn test_segmented_download_completes() {
 async fn test_segmented_download_with_verifier() {
     let mock_server = setup_segmented_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_verified");
 
     let id = manager
@@ -92,7 +97,11 @@ async fn test_segmented_download_with_verifier() {
 async fn test_segmented_download_verification_fails() {
     let mock_server = setup_segmented_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_wrong_hash");
 
     let id = manager
@@ -123,7 +132,11 @@ async fn test_segmented_download_verification_fails() {
 async fn test_segmented_download_sha512_verifier() {
     let mock_server = setup_segmented_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_sha512");
 
     let verifier = VerifierMaybe::new(HashAlgo::Sha512, TEST_FILE_SHA512.to_string());
@@ -153,7 +166,11 @@ async fn test_segmented_download_sha512_verifier() {
 async fn test_segmented_download_md5_verifier() {
     let mock_server = setup_segmented_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_md5");
 
     let verifier = VerifierMaybe::new(HashAlgo::Md5, TEST_FILE_MD5.to_string());

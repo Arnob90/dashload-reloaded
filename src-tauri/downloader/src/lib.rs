@@ -14,6 +14,7 @@ pub mod length_getter;
 pub mod listener;
 pub mod message_pass;
 pub mod misc;
+pub mod rate_limiter;
 pub mod request_headers;
 pub mod retry_scheme;
 pub mod segmented_verifier;

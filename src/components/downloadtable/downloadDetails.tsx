@@ -14,9 +14,10 @@ import {
     ScrollArea,
     Stack,
     Button,
+    NumberInput,
 } from "@mantine/core";
 import { bytesToMIB } from "../../code/utils.ts";
-import { useDownloadData, useRetryDownload } from "../../code/useDownloads.ts";
+import { useDownloadData, useRetryDownload, useSetPerDownloadRateLimit } from "../../code/useDownloads.ts";
 import { TableEntry } from "./tableEntry.ts";
 import { Copy, Check, X, FolderOpen, Globe, RotateCcw } from "lucide-react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -169,6 +170,23 @@ export function DownloadDetailsPane({ entry, onClose }: DownloadDetailsPaneProps
     const isSegmented = segments.some((segment) => segment.info != null);
 
     const { mutate: retryDownload } = useRetryDownload();
+    const { mutate: setRateLimit, isPending: isSavingRateLimit } = useSetPerDownloadRateLimit();
+    const [rateLimitInput, setRateLimitInput] = useState("");
+    useEffect(() => {
+        setRateLimitInput(entry.rateLimit == null ? "" : String(entry.rateLimit / (1024 * 1024)));
+    }, [entry.id, entry.rateLimit]);
+
+    const handleSaveRateLimit = () => {
+        const parsed = rateLimitInput.trim() === "" ? null : Number(rateLimitInput);
+        if (parsed !== null && (!Number.isFinite(parsed) || parsed <= 0)) {
+            notifications.show({ title: "Invalid speed limit", message: "Enter a value greater than zero, or clear the field for unlimited.", color: "red" });
+            return;
+        }
+        setRateLimit({ id: entry.id, limit: parsed === null ? null : Math.max(1, Math.round(parsed * 1024 * 1024)) }, {
+            onSuccess: () => notifications.show({ title: "Speed limit updated", message: parsed === null ? "This download is unlimited." : "The per-download limit has been applied.", color: "teal" }),
+            onError: (err) => notifications.show({ title: "Failed to update speed limit", message: err.message, color: "red" }),
+        });
+    };
     const handleRetry = () => {
         retryDownload(entry.id, {
             onError: (err) => {
@@ -215,9 +233,10 @@ export function DownloadDetailsPane({ entry, onClose }: DownloadDetailsPaneProps
 
     return (
         <Paper
-            h={260}
+            h={320}
             radius={0}
             style={{
+                flexShrink: 0,
                 background: "rgba(24, 26, 32, 0.75)",
                 backdropFilter: "blur(16px)",
                 WebkitBackdropFilter: "blur(16px)",
@@ -229,9 +248,16 @@ export function DownloadDetailsPane({ entry, onClose }: DownloadDetailsPaneProps
             }}
             p="md"
         >
-            <Tabs value={currentTab} onChange={setActiveTab} variant="pills" radius="sm">
+            <Tabs
+                value={currentTab}
+                onChange={setActiveTab}
+                variant="pills"
+                radius="sm"
+                h="100%"
+                style={{ display: "flex", flexDirection: "column" }}
+            >
                 {/* Top Header: Tabs on Left, Close (X) on Right */}
-                <Group justify="space-between" mb="sm">
+                <Group justify="space-between" mb="sm" style={{ flexShrink: 0 }}>
                     <Tabs.List>
                         <Tabs.Tab value="overview" fz="xs" fw={500}>
                             Overview
@@ -260,231 +286,252 @@ export function DownloadDetailsPane({ entry, onClose }: DownloadDetailsPaneProps
                     </ActionIcon>
                 </Group>
 
-                {/* TAB 1: OVERVIEW */}
-                <Tabs.Panel value="overview">
-                    {/* File Title and Status Badge */}
-                    <Group justify="space-between" mb="xs">
-                        <Text size="sm" fw={600} truncate maw="75%">
-                            {entry.filename}
-                        </Text>
-                        <Group gap="xs" wrap="nowrap">
-                            <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
-                                {formatDuration(entry.elapsedTimeMs)} elapsed
+                {/* Scrollable body; the key resets scroll position on tab change */}
+                <ScrollArea key={currentTab} style={{ flex: 1, minHeight: 0 }} offsetScrollbars>
+                    {/* TAB 1: OVERVIEW */}
+                    <Tabs.Panel value="overview">
+                        {/* File Title and Status Badge */}
+                        <Group justify="space-between" mb="xs">
+                            <Text size="sm" fw={600} truncate maw="75%">
+                                {entry.filename}
                             </Text>
-                            <Badge color={colorMap[entry.status.kind] ?? "gray"} variant="light" size="sm">
-                                {entry.status.kind}
-                            </Badge>
-                        </Group>
-                    </Group>
-
-                    {/* Progress Bar & Stats */}
-                    <Box mb="md">
-                        <Progress
-                            value={pct}
-                            size="md"
-                            radius="xl"
-                            color={pct === 100 ? "teal" : "blue"}
-                            mb={6}
-                            styles={{
-                                section: {
-                                    transition: "width 300ms ease-in-out",
-                                },
-                            }}
-                        />
-                        <Group justify="space-between" gap="xs">
-                            <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
-                                {pct}% • {bytesToMIB(entry.downloaded).toFixed(1)} MiB of{" "}
-                                {entry.total != null ? `${bytesToMIB(entry.total).toFixed(1)} MiB` : "Unknown"}
-                            </Text>
-                            <Group gap="md" wrap="nowrap">
-                                {etaText && (
-                                    <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
-                                        ETA {etaText}
-                                    </Text>
-                                )}
-                                <Text
-                                    size="xs"
-                                    fw={500}
-                                    c={entry.speed ? "blue" : "dimmed"}
-                                    style={{ fontVariantNumeric: "tabular-nums" }}
-                                >
-                                    {entry.speed && entry.speed > 0
-                                        ? `${bytesToMIB(entry.speed).toFixed(2)} MiB/s`
-                                        : null}
+                            <Group gap="xs" wrap="nowrap">
+                                <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
+                                    {formatDuration(entry.elapsedTimeMs)} elapsed
                                 </Text>
-                            </Group>
-                        </Group>
-                    </Box>
-
-                    {/* Structured 2-Column Cards for URL & Filepath */}
-                    <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                        {/* Download URL Box */}
-                        <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                            <Text size="xs" fw={600} c="dimmed" mb={4}>
-                                DOWNLOAD URL
-                            </Text>
-                            <Group justify="space-between" wrap="nowrap">
-                                <Group gap="xs" wrap="nowrap" style={{ flex: 1, overflow: "hidden" }}>
-                                    <Globe size={14} className="text-dimmed" />
-                                    <Text size="xs" truncate title={entry.url}>
-                                        {entry.url}
-                                    </Text>
-                                </Group>
-                                <CopyButton value={entry.url} timeout={2000}>
-                                    {({ copied, copy }) => (
-                                        <Tooltip label={copied ? "Copied" : "Copy URL"} position="top">
-                                            <ActionIcon variant="subtle" color={copied ? "teal" : "gray"} size="xs" onClick={copy}>
-                                                {copied ? <Check size={12} /> : <Copy size={12} />}
-                                            </ActionIcon>
-                                        </Tooltip>
-                                    )}
-                                </CopyButton>
-                            </Group>
-                        </Paper>
-
-                        {/* Save Location Box */}
-                        <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                            <Text size="xs" fw={600} c="dimmed" mb={4}>
-                                SAVE LOCATION
-                            </Text>
-                            <Group justify="space-between" wrap="nowrap">
-                                <Group gap="xs" wrap="nowrap" style={{ flex: 1, overflow: "hidden" }}>
-                                    <FolderOpen size={14} className="text-dimmed" />
-                                    <Text size="xs" truncate title={entry.filepath}>
-                                        {entry.filepath}
-                                    </Text>
-                                </Group>
-                                <Tooltip label="Show in File Manager" position="top">
-                                    <ActionIcon variant="subtle" color="gray" size="xs" onClick={handleReveal}>
-                                        <FolderOpen size={12} />
-                                    </ActionIcon>
-                                </Tooltip>
-                            </Group>
-                        </Paper>
-                    </SimpleGrid>
-                </Tabs.Panel>
-
-                {/* TAB 1b: ERROR & DIAGNOSTICS (only visible when Failed) */}
-                {isFailed && (
-                    <Tabs.Panel value="error">
-                        <Stack gap="sm">
-                            <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                                <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                    FAILURE CATEGORY
-                                </Text>
-                                <Badge color="red" variant="light" size="sm">
-                                    {errorCategoryLabel(entry.failureDetails!.error)}
+                                <Badge color={colorMap[entry.status.kind] ?? "gray"} variant="light" size="sm">
+                                    {entry.status.kind}
                                 </Badge>
-                            </Paper>
+                            </Group>
+                        </Group>
 
+                        {/* Progress Bar & Stats */}
+                        <Box mb="sm">
+                            <Progress
+                                value={pct}
+                                size="md"
+                                radius="xl"
+                                color={pct === 100 ? "teal" : "blue"}
+                                mb={6}
+                                styles={{
+                                    section: {
+                                        transition: "width 300ms ease-in-out",
+                                    },
+                                }}
+                            />
+                            <Group justify="space-between" gap="xs">
+                                <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
+                                    {pct}% • {bytesToMIB(entry.downloaded).toFixed(1)} MiB of{" "}
+                                    {entry.total != null ? `${bytesToMIB(entry.total).toFixed(1)} MiB` : "Unknown"}
+                                </Text>
+                                <Group gap="md" wrap="nowrap">
+                                    {etaText && (
+                                        <Text size="xs" c="dimmed" style={{ fontVariantNumeric: "tabular-nums" }}>
+                                            ETA {etaText}
+                                        </Text>
+                                    )}
+                                    <Text
+                                        size="xs"
+                                        fw={500}
+                                        c={entry.speed ? "blue" : "dimmed"}
+                                        style={{ fontVariantNumeric: "tabular-nums" }}
+                                    >
+                                        {entry.speed && entry.speed > 0
+                                            ? `${bytesToMIB(entry.speed).toFixed(2)} MiB/s`
+                                            : null}
+                                    </Text>
+                                </Group>
+                            </Group>
+                        </Box>
+
+                        {/* Compact single-line speed limit */}
+                        <Group gap="xs" mb="sm">
+                            <Text size="xs" fw={500}>
+                                Speed limit (MiB/s)
+                            </Text>
+                            <NumberInput
+                                aria-label="Download speed limit in MiB per second"
+                                placeholder="Unlimited"
+                                size="xs"
+                                w={140}
+                                min={0.01}
+                                decimalScale={2}
+                                value={rateLimitInput}
+                                onChange={(value) => setRateLimitInput(String(value))}
+                            />
+                            <Button size="xs" onClick={handleSaveRateLimit} loading={isSavingRateLimit}>
+                                Apply
+                            </Button>
+                        </Group>
+
+                        {/* Structured 2-Column Cards for URL & Filepath */}
+                        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                            {/* Download URL Box */}
                             <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                                <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                    FAILURE MESSAGE
+                                <Text size="xs" fw={600} c="dimmed" mb={4}>
+                                    DOWNLOAD URL
                                 </Text>
-                                <Text size="xs" style={{ wordBreak: "break-word" }}>
-                                    {errorMessage(entry.failureDetails!.error)}
-                                </Text>
+                                <Group justify="space-between" wrap="nowrap">
+                                    <Group gap="xs" wrap="nowrap" style={{ flex: 1, overflow: "hidden" }}>
+                                        <Globe size={14} className="text-dimmed" />
+                                        <Text size="xs" truncate title={entry.url}>
+                                            {entry.url}
+                                        </Text>
+                                    </Group>
+                                    <CopyButton value={entry.url} timeout={2000}>
+                                        {({ copied, copy }) => (
+                                            <Tooltip label={copied ? "Copied" : "Copy URL"} position="top">
+                                                <ActionIcon variant="subtle" color={copied ? "teal" : "gray"} size="xs" onClick={copy}>
+                                                    {copied ? <Check size={12} /> : <Copy size={12} />}
+                                                </ActionIcon>
+                                            </Tooltip>
+                                        )}
+                                    </CopyButton>
+                                </Group>
                             </Paper>
 
-                            {entry.failureDetails!.error.kind === "DiskError" &&
-                                entry.failureDetails!.error.payload.path && (
+                            {/* Save Location Box */}
+                            <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                <Text size="xs" fw={600} c="dimmed" mb={4}>
+                                    SAVE LOCATION
+                                </Text>
+                                <Group justify="space-between" wrap="nowrap">
+                                    <Group gap="xs" wrap="nowrap" style={{ flex: 1, overflow: "hidden" }}>
+                                        <FolderOpen size={14} className="text-dimmed" />
+                                        <Text size="xs" truncate title={entry.filepath}>
+                                            {entry.filepath}
+                                        </Text>
+                                    </Group>
+                                    <Tooltip label="Show in File Manager" position="top">
+                                        <ActionIcon variant="subtle" color="gray" size="xs" onClick={handleReveal}>
+                                            <FolderOpen size={12} />
+                                        </ActionIcon>
+                                    </Tooltip>
+                                </Group>
+                            </Paper>
+                        </SimpleGrid>
+                    </Tabs.Panel>
+
+                    {/* TAB 1b: ERROR & DIAGNOSTICS (only visible when Failed) */}
+                    {isFailed && entry.failureDetails && (
+                        <Tabs.Panel value="error">
+                            <Stack gap="sm">
+                                <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                    <Text size="xs" fw={600} c="dimmed" mb={2}>
+                                        FAILURE CATEGORY
+                                    </Text>
+                                    <Badge color="red" variant="light" size="sm">
+                                        {errorCategoryLabel(entry.failureDetails.error)}
+                                    </Badge>
+                                </Paper>
+
+                                <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                    <Text size="xs" fw={600} c="dimmed" mb={2}>
+                                        FAILURE MESSAGE
+                                    </Text>
+                                    <Text size="xs" style={{ wordBreak: "break-word" }}>
+                                        {errorMessage(entry.failureDetails.error)}
+                                    </Text>
+                                </Paper>
+
+                                {entry.failureDetails.error.kind === "DiskError" &&
+                                    entry.failureDetails.error.payload.path && (
+                                        <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                            <Text size="xs" fw={600} c="dimmed" mb={2}>
+                                                AFFECTED PATH
+                                            </Text>
+                                            <Text size="xs" style={{ wordBreak: "break-all" }}>
+                                                {entry.failureDetails.error.payload.path}
+                                            </Text>
+                                        </Paper>
+                                    )}
+
+                                {entry.failureDetails.error.kind === "VerifyError" && (
                                     <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
                                         <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                            AFFECTED PATH
+                                            CHECKSUM MISMATCH
                                         </Text>
                                         <Text size="xs" style={{ wordBreak: "break-all" }}>
-                                            {entry.failureDetails!.error.payload.path}
+                                            Expected: {entry.failureDetails.error.payload.expected}
+                                        </Text>
+                                        <Text size="xs" style={{ wordBreak: "break-all" }}>
+                                            Actual:   {entry.failureDetails.error.payload.actual}
                                         </Text>
                                     </Paper>
                                 )}
 
-                            {entry.failureDetails!.error.kind === "VerifyError" && (
                                 <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
                                     <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                        CHECKSUM MISMATCH
+                                        SUGGESTED ACTION
                                     </Text>
-                                    <Text size="xs" style={{ wordBreak: "break-all" }}>
-                                        Expected: {entry.failureDetails!.error.payload.expected}
-                                    </Text>
-                                    <Text size="xs" style={{ wordBreak: "break-all" }}>
-                                        Actual:   {entry.failureDetails!.error.payload.actual}
+                                    <Text size="xs" c="dimmed">
+                                        {errorRemediation(entry.failureDetails.error)}
                                     </Text>
                                 </Paper>
-                            )}
 
-                            <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                                <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                    SUGGESTED ACTION
-                                </Text>
-                                <Text size="xs" c="dimmed">
-                                    {errorRemediation(entry.failureDetails!.error)}
-                                </Text>
-                            </Paper>
+                                <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="xs">
+                                    <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                        <Text size="xs" fw={600} c="dimmed" mb={2}>
+                                            FAILED AT
+                                        </Text>
+                                        <Text size="xs">
+                                            {entry.failureDetails.timestamp_secs > 0
+                                                ? new Date(
+                                                    entry.failureDetails.timestamp_secs * 1000,
+                                                ).toLocaleString()
+                                                : "unknown"}
+                                        </Text>
+                                    </Paper>
+                                    <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                        <Text size="xs" fw={600} c="dimmed" mb={2}>
+                                            FAILED SEGMENT
+                                        </Text>
+                                        <Text size="xs">
+                                            {entry.failureDetails.failed_segment_index != null
+                                                ? `Segment ${entry.failureDetails.failed_segment_index + 1}`
+                                                : "unknown"}
+                                        </Text>
+                                    </Paper>
+                                    <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
+                                        <Text size="xs" fw={600} c="dimmed" mb={2}>
+                                            ATTEMPTS MADE
+                                        </Text>
+                                        <Text size="xs">{entry.failureDetails.attempts_made}</Text>
+                                    </Paper>
+                                </SimpleGrid>
 
-                            <SimpleGrid cols={{ base: 2, sm: 3 }} spacing="xs">
-                                <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                                    <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                        FAILED AT
-                                    </Text>
-                                    <Text size="xs">
-                                        {entry.failureDetails!.timestamp_secs > 0
-                                            ? new Date(
-                                                entry.failureDetails!.timestamp_secs * 1000,
-                                            ).toLocaleString()
-                                            : "unknown"}
-                                    </Text>
-                                </Paper>
-                                <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                                    <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                        FAILED SEGMENT
-                                    </Text>
-                                    <Text size="xs">
-                                        {entry.failureDetails!.failed_segment_index != null
-                                            ? `Segment ${entry.failureDetails!.failed_segment_index + 1}`
-                                            : "unknown"}
-                                    </Text>
-                                </Paper>
-                                <Paper withBorder p="xs" radius="md" shadow="xs" bg="dark.7">
-                                    <Text size="xs" fw={600} c="dimmed" mb={2}>
-                                        ATTEMPTS MADE
-                                    </Text>
-                                    <Text size="xs">{entry.failureDetails!.attempts_made}</Text>
-                                </Paper>
-                            </SimpleGrid>
+                                <Group justify="space-between" mt="xs">
+                                    <CopyButton
+                                        value={buildErrorReport(entry, entry.failureDetails)}
+                                        timeout={3000}
+                                    >
+                                        {({ copied, copy }) => (
+                                            <Button
+                                                variant="light"
+                                                size="xs"
+                                                leftSection={copied ? <Check size={12} /> : <Copy size={12} />}
+                                                onClick={copy}
+                                            >
+                                                {copied ? "Copied" : "Copy Error Details"}
+                                            </Button>
+                                        )}
+                                    </CopyButton>
+                                    <Button
+                                        variant="filled"
+                                        color="red"
+                                        size="xs"
+                                        leftSection={<RotateCcw size={12} />}
+                                        onClick={handleRetry}
+                                    >
+                                        Retry Download
+                                    </Button>
+                                </Group>
+                            </Stack>
+                        </Tabs.Panel>
+                    )}
 
-                            <Group justify="space-between" mt="xs">
-                                <CopyButton
-                                    value={buildErrorReport(entry, entry.failureDetails!)}
-                                    timeout={3000}
-                                >
-                                    {({ copied, copy }) => (
-                                        <Button
-                                            variant="light"
-                                            size="xs"
-                                            leftSection={copied ? <Check size={12} /> : <Copy size={12} />}
-                                            onClick={copy}
-                                        >
-                                            {copied ? "Copied" : "Copy Error Details"}
-                                        </Button>
-                                    )}
-                                </CopyButton>
-                                <Button
-                                    variant="filled"
-                                    color="red"
-                                    size="xs"
-                                    leftSection={<RotateCcw size={12} />}
-                                    onClick={handleRetry}
-                                >
-                                    Retry Download
-                                </Button>
-                            </Group>
-                        </Stack>
-                    </Tabs.Panel>
-                )}
-
-                {/* TAB 2: PER-SEGMENT PROGRESS */}
-                <Tabs.Panel value="segments">
-                    <ScrollArea h={160} offsetScrollbars>
+                    {/* TAB 2: PER-SEGMENT PROGRESS */}
+                    <Tabs.Panel value="segments">
                         {segments.length === 0 ? (
                             <Text size="xs" c="dimmed">
                                 No segment data available.
@@ -565,12 +612,10 @@ export function DownloadDetailsPane({ entry, onClose }: DownloadDetailsPaneProps
                                 })}
                             </Stack>
                         )}
-                    </ScrollArea>
-                </Tabs.Panel>
+                    </Tabs.Panel>
 
-                {/* TAB 3: HTTP HEADERS */}
-                <Tabs.Panel value="headers">
-                    <ScrollArea h={160} offsetScrollbars>
+                    {/* TAB 3: HTTP HEADERS */}
+                    <Tabs.Panel value="headers">
                         <SimpleGrid cols={1} spacing="xs">
                             <Box>
                                 <Text size="xs" fw={600} c="dimmed" mb={2}>
@@ -599,8 +644,8 @@ export function DownloadDetailsPane({ entry, onClose }: DownloadDetailsPaneProps
                                 </Code>
                             </Box>
                         </SimpleGrid>
-                    </ScrollArea>
-                </Tabs.Panel>
+                    </Tabs.Panel>
+                </ScrollArea>
             </Tabs>
         </Paper>
     );

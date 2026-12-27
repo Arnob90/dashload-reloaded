@@ -153,13 +153,8 @@ pub async fn get_filesize(
     header_map: HeaderMap,
 ) -> Option<u64> {
     let req = client.head(url).headers(header_map);
-    req.send()
-        .await
-        .ok()?
-        .headers()
-        .get("Content-Length")
-        .and_then(|len| len.to_str().ok())
-        .and_then(|len_str| len_str.parse::<u64>().ok())
+    let response = req.send().await.ok()?;
+    filesize_from_headers(response.headers())
 }
 #[cfg(test)]
 mod tests {

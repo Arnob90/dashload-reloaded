@@ -26,6 +26,7 @@ export interface TableEntry {
         cookies: string | null;
     };
     elapsedTimeMs: number
+    rateLimit: number | null;
 }
 
 /**
@@ -84,6 +85,7 @@ function buildEntries(
                 cookies: segmentHeaders?.cookies ?? null,
             },
             elapsedTimeMs: data.elapsed_ms,
+            rateLimit: data.rate_limit,
         });
     }
     res.sort((a, b) => a.id.localeCompare(b.id));

@@ -4,14 +4,12 @@ use dashload_downloader::download_options::DownloadOptions;
 use dashload_downloader::{
     download_manager::DownloadManager,
     download_run_error::DownloadRunError,
-    download_status::{DownloadState, DownloadStatus},
-    request_headers::RequestHeaders,
+    download_status::DownloadState,
     verifier::{HashAlgo, VerifierMaybe},
 };
 use log::info;
-use std::path::PathBuf;
 use std::time::Duration;
-use wiremock::MockServer;
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
@@ -21,7 +19,11 @@ async fn test_single_stream_download_completes() {
     info!("Test started");
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_single");
     info!("Reached this point");
     // Request 4 segments but server doesn't support ranges -> should fail
@@ -50,7 +52,11 @@ async fn test_single_stream_download_completes() {
 async fn test_single_stream_with_verifier() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_single_verified");
 
     let id = manager
@@ -88,7 +94,11 @@ async fn test_single_stream_with_verifier() {
 async fn test_verifying_state_sent_during_verification() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_verify_state");
 
     let id = manager
@@ -109,7 +119,9 @@ async fn test_verifying_state_sent_during_verification() {
         .expect("Download timed out");
 
     // With the fix, the final state should still be Completed
-    assert!(matches!(final_status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE));
+    assert!(
+        matches!(final_status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE)
+    );
 
     // Verify file content
     let content = tokio::fs::read(&path)
@@ -125,7 +137,11 @@ async fn test_verifying_state_sent_during_verification() {
 async fn test_verify_download_completed() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_verify_completed");
 
     // Add download without verifier first
@@ -148,14 +164,16 @@ async fn test_verify_download_completed() {
     assert!(matches!(status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE));
 
     // Now verify the completed download with correct hash
-    let result = manager
+    manager
         .verify_download(&id, create_sha256_verifier())
         .await
         .expect("Verification should succeed with correct hash");
 
     // After verification, the status should still be Completed
     let final_status = manager.get_item_status(&id).unwrap();
-    assert!(matches!(final_status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE));
+    assert!(
+        matches!(final_status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE)
+    );
 
     cleanup_file(&path).await;
 }
@@ -165,7 +183,11 @@ async fn test_verify_download_completed() {
 async fn test_verify_download_wrong_hash() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_verify_wrong");
 
     // Add download without verifier first
@@ -203,20 +225,22 @@ async fn test_verify_download_wrong_hash() {
 /// Test: verify_download on non-existent download should fail with IdDoesNotExist
 #[tokio::test]
 async fn test_verify_download_not_found() {
-    let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
-    let path = temp_filepath("wiremock_verify_not_found");
-
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let result = manager
         .verify_download("non-existent-id", create_sha256_verifier())
         .await;
     assert!(result.is_err(), "Should fail for non-existent download");
-    
-    // Verify error is IdDoesNotExist
-    assert!(matches!(result, Err(dashload_downloader::download_manager::ManagerError::IdDoesNotExist)));
 
-    cleanup_file(&path).await;
+    // Verify error is IdDoesNotExist
+    assert!(matches!(
+        result,
+        Err(dashload_downloader::download_manager::ManagerError::IdDoesNotExist)
+    ));
 }
 
 /// Test: verify_download on Running download should fail
@@ -225,7 +249,11 @@ async fn test_verify_download_running() {
     // Use dynamic range mock server with delay on last segment
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_verify_running");
 
     let id = manager
@@ -245,9 +273,14 @@ async fn test_verify_download_running() {
     // Try to verify while running - should fail
     let result = manager.verify_download(&id, create_sha256_verifier()).await;
     assert!(result.is_err(), "Should fail for running download");
-    
+
     // Check error message indicates wrong state
-    assert!(result.unwrap_err().to_string().contains("not in a completed state"));
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("not in a completed state")
+    );
 
     // Clean up - stop the download
     let _ = manager.stop(&id).await;
@@ -259,7 +292,11 @@ async fn test_verify_download_running() {
 async fn test_verify_download_twice() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_verify_twice");
 
     let id = manager
@@ -284,7 +321,9 @@ async fn test_verify_download_twice() {
     assert!(result2.is_ok(), "Second verification should also succeed");
 
     let final_status = manager.get_item_status(&id).unwrap();
-    assert!(matches!(final_status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE));
+    assert!(
+        matches!(final_status.state, DownloadState::Completed { size } if size == TEST_FILE_SIZE)
+    );
 
     cleanup_file(&path).await;
 }
@@ -294,7 +333,11 @@ async fn test_verify_download_twice() {
 async fn test_single_stream_sha512_verifier() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_single_sha512");
 
     let verifier = VerifierMaybe::new(HashAlgo::Sha512, TEST_FILE_SHA512.to_string());
@@ -324,7 +367,11 @@ async fn test_single_stream_sha512_verifier() {
 async fn test_single_stream_verification_fails() {
     let mock_server = setup_single_stream_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_single_wrong");
 
     let id = manager
