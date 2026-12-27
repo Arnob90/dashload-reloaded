@@ -59,6 +59,16 @@ fn get_global_rate_limit(state: State<'_, AppState>) -> Option<u64> {
 }
 
 #[tauri::command]
+async fn set_per_download_rate_limit(
+    state: State<'_, AppState>,
+    id: &str,
+    limit: Option<u64>,
+) -> Result<(), ApiError<ManagerError>> {
+    state.download_manager.set_item_rate_limit(id, limit)?;
+    Ok(())
+}
+
+#[tauri::command]
 async fn add_download(
     state: State<'_, AppState>,
     opts: DownloadOptions,
@@ -198,6 +208,7 @@ pub fn get_handlers() -> impl Fn(Invoke<tauri::Wry>) -> bool {
         set_config_file,
         stop_download,
         verify_download,
-        get_global_rate_limit
+        get_global_rate_limit,
+        set_per_download_rate_limit
     ]
 }
