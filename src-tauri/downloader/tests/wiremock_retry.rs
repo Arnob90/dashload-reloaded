@@ -3,9 +3,7 @@
 use dashload_downloader::download_options::DownloadOptions;
 
 use dashload_downloader::{
-    download_manager::DownloadManager,
-    download_status::DownloadState,
-    verifier::VerifierMaybe,
+    download_manager::DownloadManager, download_status::DownloadState, verifier::VerifierMaybe,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +12,7 @@ use tokio::time::timeout;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
@@ -45,8 +44,7 @@ async fn setup_fail_first_mock_server() -> MockServer {
     Mock::given(method("HEAD"))
         .and(path("/test-file.bin"))
         .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Content-Length", SMALL_FILE_SIZE.to_string()),
+            ResponseTemplate::new(200).insert_header("Content-Length", SMALL_FILE_SIZE.to_string()),
         )
         .mount(&server)
         .await;
@@ -63,7 +61,11 @@ async fn setup_fail_first_mock_server() -> MockServer {
 #[tokio::test]
 async fn retry_stopped_download_reuses_id_and_restarts() {
     let server = start_universal_mock_server(SMALL_FILE_SIZE, Duration::from_secs(2)).await;
-    let manager = DownloadManager::new(reqwest::Client::new(), 50);
+    let manager = DownloadManager::new(
+        reqwest::Client::new(),
+        50,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("retry_stopped");
 
     let id = manager
@@ -101,10 +103,13 @@ async fn retry_stopped_download_reuses_id_and_restarts() {
     assert!(manager.download_items.contains_key(&id));
     assert_eq!(manager.download_items.len(), 1);
 
-    let final_status = timeout(Duration::from_secs(15), poll_until_completed(&manager, &id, 14_000))
-        .await
-        .expect("poll timed out")
-        .expect("download timed out");
+    let final_status = timeout(
+        Duration::from_secs(15),
+        poll_until_completed(&manager, &id, 14_000),
+    )
+    .await
+    .expect("poll timed out")
+    .expect("download timed out");
     assert!(
         matches!(final_status.state, DownloadState::Completed { .. }),
         "unexpected final state: {:?}",
@@ -121,7 +126,11 @@ async fn retry_stopped_download_reuses_id_and_restarts() {
 #[tokio::test]
 async fn retry_after_failure_recreates_file() {
     let server = setup_fail_first_mock_server().await;
-    let manager = DownloadManager::new(reqwest::Client::new(), 50);
+    let manager = DownloadManager::new(
+        reqwest::Client::new(),
+        50,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("retry_failed");
 
     let id = manager
@@ -136,10 +145,13 @@ async fn retry_after_failure_recreates_file() {
         .await
         .expect("add_download failed");
 
-    let failed = timeout(Duration::from_secs(15), poll_until_completed(&manager, &id, 14_000))
-        .await
-        .expect("poll timed out")
-        .expect("download timed out");
+    let failed = timeout(
+        Duration::from_secs(15),
+        poll_until_completed(&manager, &id, 14_000),
+    )
+    .await
+    .expect("poll timed out")
+    .expect("download timed out");
     assert!(
         matches!(failed.state, DownloadState::Failed(_)),
         "expected Failed, got {:?}",
@@ -152,10 +164,13 @@ async fn retry_after_failure_recreates_file() {
         .expect("retry failed");
     assert_eq!(retried, id);
 
-    let final_status = timeout(Duration::from_secs(15), poll_until_completed(&manager, &id, 14_000))
-        .await
-        .expect("poll timed out")
-        .expect("download timed out");
+    let final_status = timeout(
+        Duration::from_secs(15),
+        poll_until_completed(&manager, &id, 14_000),
+    )
+    .await
+    .expect("poll timed out")
+    .expect("download timed out");
     assert!(
         matches!(final_status.state, DownloadState::Completed { .. }),
         "unexpected final state: {:?}",
@@ -172,7 +187,11 @@ async fn retry_after_failure_recreates_file() {
 async fn retry_does_not_delete_new_file() {
     timeout(Duration::from_secs(20), async {
         let server = start_universal_mock_server(SMALL_FILE_SIZE, Duration::from_secs(2)).await;
-        let manager = DownloadManager::new(reqwest::Client::new(), 50);
+        let manager = DownloadManager::new(
+            reqwest::Client::new(),
+            50,
+            dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+        );
         let path = temp_filepath("retry_keep_file");
 
         let id = manager
@@ -200,7 +219,10 @@ async fn retry_does_not_delete_new_file() {
         let final_status = poll_until_completed(&manager, &id, 15_000)
             .await
             .expect("download timed out");
-        assert!(matches!(final_status.state, DownloadState::Completed { .. }));
+        assert!(matches!(
+            final_status.state,
+            DownloadState::Completed { .. }
+        ));
         assert!(path.exists(), "file disappeared after retry completed");
         assert_eq!(
             tokio::fs::read(&path).await.expect("read file"),

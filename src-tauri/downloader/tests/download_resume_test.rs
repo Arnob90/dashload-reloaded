@@ -32,7 +32,11 @@ fn default_test_headers() -> RequestHeaders {
 #[ignore = "Live Network Test"]
 async fn test_segmented_download_progress() {
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 200);
+    let manager = DownloadManager::new(
+        client,
+        200,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("mint_segmented");
 
     // Pass VerifierMaybe::none() and default request headers
@@ -73,7 +77,11 @@ async fn test_segmented_download_progress() {
 #[ignore = "Live Network Test"]
 async fn test_pause_and_resume_lifecycle() {
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 200);
+    let manager = DownloadManager::new(
+        client,
+        200,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("mint_resume");
 
     let id = manager
@@ -140,7 +148,11 @@ async fn test_pause_and_resume_lifecycle() {
 #[ignore = "Live Network Test"]
 async fn test_single_stream_download() {
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 200);
+    let manager = DownloadManager::new(
+        client,
+        200,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("mint_single");
     // 1 segment (N = 1) with VerifierMaybe::none() and request headers
     let id = manager

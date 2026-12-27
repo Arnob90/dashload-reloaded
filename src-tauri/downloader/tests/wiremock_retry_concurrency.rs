@@ -15,12 +15,17 @@ use std::time::Duration;
 use tokio::time::timeout;
 use wiremock::MockServer;
 
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
 const SMALL_FILE_SIZE: usize = 64 * 1024;
 
-async fn add_slow_download(manager: &DownloadManager, server: &MockServer, path: &PathBuf) -> String {
+async fn add_slow_download(
+    manager: &DownloadManager,
+    server: &MockServer,
+    path: &PathBuf,
+) -> String {
     manager
         .add_download(
             DownloadOptions::new(format!("{}/test-file.bin", server.uri()), path.clone())
@@ -33,11 +38,7 @@ async fn add_slow_download(manager: &DownloadManager, server: &MockServer, path:
         .expect("add_download failed")
 }
 
-async fn add_and_stop(
-    manager: &DownloadManager,
-    server: &MockServer,
-    path: &PathBuf,
-) -> String {
+async fn add_and_stop(manager: &DownloadManager, server: &MockServer, path: &PathBuf) -> String {
     let id = add_slow_download(manager, server, path).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     timeout(Duration::from_secs(15), manager.stop(&id))
@@ -55,7 +56,11 @@ async fn add_and_stop(
 async fn concurrent_retry_calls_spawn_one_runner() {
     timeout(Duration::from_secs(25), async {
         let server = start_universal_mock_server(SMALL_FILE_SIZE, Duration::from_secs(2)).await;
-        let manager = DownloadManager::new(reqwest::Client::new(), 50);
+        let manager = DownloadManager::new(
+            reqwest::Client::new(),
+            50,
+            dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+        );
         let path = temp_filepath("concurrent_retry");
 
         let id = add_and_stop(&manager, &server, &path).await;
@@ -99,7 +104,10 @@ async fn concurrent_retry_calls_spawn_one_runner() {
         .await
         .expect("poll timed out")
         .expect("download timed out");
-        assert!(matches!(final_status.state, DownloadState::Completed { .. }));
+        assert!(matches!(
+            final_status.state,
+            DownloadState::Completed { .. }
+        ));
 
         cleanup_file(&path).await;
     })
@@ -111,7 +119,11 @@ async fn concurrent_retry_calls_spawn_one_runner() {
 async fn stop_then_concurrent_retry_keeps_file() {
     timeout(Duration::from_secs(25), async {
         let server = start_universal_mock_server(SMALL_FILE_SIZE, Duration::from_secs(2)).await;
-        let manager = DownloadManager::new(reqwest::Client::new(), 50);
+        let manager = DownloadManager::new(
+            reqwest::Client::new(),
+            50,
+            dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+        );
         let path = temp_filepath("stop_retry_concurrent");
 
         let id = add_slow_download(&manager, &server, &path).await;
@@ -121,9 +133,7 @@ async fn stop_then_concurrent_retry_keeps_file() {
             timeout(Duration::from_secs(15), manager.stop(&id)),
             timeout(Duration::from_secs(15), manager.retry(&id)),
         );
-        stop_result
-            .expect("stop timed out")
-            .expect("stop failed");
+        stop_result.expect("stop timed out").expect("stop failed");
         let retry_result = retry_result.expect("retry timed out");
 
         match retry_result {
@@ -153,7 +163,10 @@ async fn stop_then_concurrent_retry_keeps_file() {
                     manager.get_item_status(&id).unwrap().state,
                     DownloadState::Stopped
                 ));
-                assert!(!path.exists(), "stopped download should have removed its file");
+                assert!(
+                    !path.exists(),
+                    "stopped download should have removed its file"
+                );
             }
             other => panic!("unexpected retry result: {other:?}"),
         }
@@ -168,7 +181,11 @@ async fn stop_then_concurrent_retry_keeps_file() {
 async fn stop_and_resume_do_not_deadlock() {
     timeout(Duration::from_secs(25), async {
         let server = start_universal_mock_server(SMALL_FILE_SIZE, Duration::from_secs(2)).await;
-        let manager = DownloadManager::new(reqwest::Client::new(), 50);
+        let manager = DownloadManager::new(
+            reqwest::Client::new(),
+            50,
+            dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+        );
         let path = temp_filepath("stop_resume_concurrent");
 
         let id = add_slow_download(&manager, &server, &path).await;
@@ -178,9 +195,7 @@ async fn stop_and_resume_do_not_deadlock() {
             timeout(Duration::from_secs(15), manager.stop(&id)),
             timeout(Duration::from_secs(15), manager.resume(&id)),
         );
-        stop_result
-            .expect("stop timed out")
-            .expect("stop failed");
+        stop_result.expect("stop timed out").expect("stop failed");
         let resume_result = resume_result.expect("resume timed out");
 
         // Either ordering is acceptable: resume may be a no-op on the running
@@ -210,7 +225,11 @@ async fn stop_and_resume_do_not_deadlock() {
 async fn concurrent_delete_and_retry_orphans_no_runner() {
     timeout(Duration::from_secs(25), async {
         let server = start_universal_mock_server(SMALL_FILE_SIZE, Duration::from_secs(2)).await;
-        let manager = DownloadManager::new(reqwest::Client::new(), 50);
+        let manager = DownloadManager::new(
+            reqwest::Client::new(),
+            50,
+            dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+        );
         let path = temp_filepath("delete_retry_concurrent");
 
         let id = add_and_stop(&manager, &server, &path).await;

@@ -7,7 +7,7 @@ use crate::retry_scheme::RetryScheme;
 use crate::segmented_verifier::SegmentVerificationError;
 use atomic_time::{AtomicDuration, Ordering};
 use bytes::Bytes;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -40,13 +40,6 @@ pub enum SegmentCommand {
     Nothing,
 }
 
-pub enum StreamChunkResult {
-    /// The segment finished downloading successfully.
-    Finished,
-    /// The segment was interrupted by a control command (Pause/Stop).
-    Interrupted(SegmentCommand),
-}
-
 /// Represents the result of fetching the next chunk from a response stream,
 /// or an interruption from a control command.
 pub enum NextChunkMaybe {
@@ -55,6 +48,14 @@ pub enum NextChunkMaybe {
     /// A data chunk was received (None indicates end of stream).
     Chunk(Option<Bytes>),
 }
+
+pub enum StreamChunkResult {
+    /// The segment finished downloading successfully.
+    Finished,
+    /// The segment was interrupted by a control command (Pause/Stop).
+    Interrupted(SegmentCommand),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DownloadingState {
     Connect { downloaded: u64, attempts: u32 },
@@ -166,23 +167,6 @@ impl InPlaceSegment {
         Ok((required_segment, reciever))
     }
 
-    /// Selects between receiving the next chunk from the response stream
-    /// or handling a command interruption (pause/stop).
-    async fn get_next_chunk_or_cancel(
-        &self,
-        res: &mut Response,
-    ) -> Result<NextChunkMaybe, DownloadRunError> {
-        let mut reciever = self.command_reciever.clone();
-        Ok(tokio::select! {
-            next_chunk = res.chunk() => {
-                NextChunkMaybe::Chunk(next_chunk?)
-            }
-            _ = reciever.changed() => {
-                NextChunkMaybe::Interrupted(*reciever.borrow())
-            }
-        })
-    }
-
     /// Public entry point: starts the segment download loop.
     /// Automatically catches any error and emits `DownloadState::Failed` to the status channel.
     pub async fn start(&self) -> Result<(), DownloadRunError> {
@@ -283,8 +267,12 @@ impl InPlaceSegment {
 
             if let Err(cmd) = self
                 .run_unless_interrupt(async {
-                    self.item_rate_limiter.acquire(chunk_size as usize).await;
-                    self.global_rate_limiter.acquire(chunk_size as usize).await;
+                    // Both limits constrain the same bytes; waiting in parallel
+                    // makes the stricter limit determine throughput.
+                    tokio::join!(
+                        self.item_rate_limiter.acquire(chunk_size as usize),
+                        self.global_rate_limiter.acquire(chunk_size as usize),
+                    );
                 })
                 .await
             {

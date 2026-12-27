@@ -86,6 +86,8 @@ impl DownloadItem {
 
         // 2. Generate segment data definitions
         let segment_datas = download_data.segments;
+        // Every segment in one download must share the same item-level budget.
+        let item_rate_limiter = BandwidthLimiter::new(download_data.rate_limit);
         // 3. Initialize InPlaceSegments and collect their receivers
         let mut segments = Vec::new();
         let mut status_receivers = Vec::new();
@@ -99,7 +101,7 @@ impl DownloadItem {
                 req_reciever,
                 download_data.state.clone(),
                 download_data.retry_scheme.clone(),
-                BandwidthLimiter::new(download_data.rate_limit),
+                item_rate_limiter.clone(),
                 global_rate_limiter.clone(),
             )
             .await?;
@@ -119,7 +121,7 @@ impl DownloadItem {
             verify_result_sender: sender,
             retry_scheme: download_data.retry_scheme,
             elapsed: AtomicDuration::new(Duration::from_millis(download_data.elapsed_ms)),
-            item_rate_limiter: BandwidthLimiter::new(download_data.rate_limit),
+            item_rate_limiter,
             global_rate_limiter,
         });
         Ok(item)

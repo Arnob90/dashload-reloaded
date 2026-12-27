@@ -9,12 +9,11 @@ use dashload_downloader::{
     request_headers::RequestHeaders,
     verifier::{HashAlgo, VerifierMaybe},
 };
-use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::NamedTempFile;
 use tokio::fs;
-use wiremock::MockServer;
 
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
@@ -23,7 +22,11 @@ use wiremock_helpers::*;
 async fn test_save_session_creates_valid_json() {
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_session");
 
     let id = manager
@@ -87,7 +90,11 @@ async fn test_save_session_creates_valid_json() {
 async fn test_reconstruct_resumes_from_snapshot() {
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_reconstruct");
 
     let id = manager
@@ -122,9 +129,14 @@ async fn test_reconstruct_resumes_from_snapshot() {
     let snapshot = manager.get_full_snapshot();
 
     // Create new manager and reconstruct
-    let new_manager = DownloadManager::reconstruct(client.clone(), 100, snapshot)
-        .await
-        .expect("Failed to reconstruct manager");
+    let new_manager = DownloadManager::reconstruct(
+        client.clone(),
+        100,
+        snapshot,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    )
+    .await
+    .expect("Failed to reconstruct manager");
 
     // Find the download in new manager
     let items = new_manager.get_all_items();
@@ -180,7 +192,11 @@ async fn test_reconstruct_resumes_from_snapshot() {
 async fn test_save_session_preserves_verifier() {
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_session_verifier");
 
     let verifier = create_sha256_verifier();
@@ -231,7 +247,11 @@ async fn test_save_session_preserves_verifier() {
 async fn test_save_session_preserves_headers() {
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_session_headers");
 
     let custom_headers = RequestHeaders {
@@ -286,7 +306,11 @@ async fn test_save_session_preserves_headers() {
 async fn test_reconstruct_multiple_downloads() {
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
 
     let path1 = temp_filepath("wiremock_multi_1");
     let path2 = temp_filepath("wiremock_multi_2");
@@ -338,9 +362,14 @@ async fn test_reconstruct_multiple_downloads() {
 
     // Reconstruct
     let snapshot = manager.get_full_snapshot();
-    let new_manager = DownloadManager::reconstruct(client.clone(), 100, snapshot)
-        .await
-        .expect("Failed to reconstruct");
+    let new_manager = DownloadManager::reconstruct(
+        client.clone(),
+        100,
+        snapshot,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    )
+    .await
+    .expect("Failed to reconstruct");
 
     // Both downloads should be present
     let items = new_manager.get_all_items();
@@ -371,7 +400,11 @@ async fn test_reconstruct_multiple_downloads() {
 async fn test_deserialize_datas_roundtrip() {
     let mock_server = setup_dynamic_range_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_deserialize");
 
     let id = manager
@@ -409,9 +442,14 @@ async fn test_deserialize_datas_roundtrip() {
 
     // Reconstruct from deserialized datas
     let client2 = reqwest::Client::new();
-    let new_manager = DownloadManager::reconstruct(client2, 100, datas)
-        .await
-        .expect("Failed to reconstruct from deserialized");
+    let new_manager = DownloadManager::reconstruct(
+        client2,
+        100,
+        datas,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    )
+    .await
+    .expect("Failed to reconstruct from deserialized");
 
     let items = new_manager.get_all_items();
     assert_eq!(items.len(), 1);

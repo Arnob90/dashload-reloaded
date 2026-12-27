@@ -13,7 +13,8 @@ use std::path::PathBuf;
 /// use dashload_downloader::download_options::DownloadOptions;
 ///
 /// let opts = DownloadOptions::new("https://example.com/file.bin", "/tmp/file.bin")
-///     .with_segments(8);
+///     .with_segments(8)
+///     .with_rate_limit(Some(128 * 1024)); // 128 KiB/s for this download
 /// ```
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DownloadOptions {
@@ -31,6 +32,9 @@ pub struct DownloadOptions {
     pub retry_scheme: RetryScheme,
     /// Optional pre-existing ID. A new UUID is generated when `None`.
     pub id: Option<String>,
+    /// Optional per-download bandwidth limit in bytes per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<u64>,
 }
 
 impl DownloadOptions {
@@ -45,6 +49,7 @@ impl DownloadOptions {
             request_headers: RequestHeaders::default(),
             retry_scheme: RetryScheme::default(),
             id: None,
+            rate_limit: None,
         }
     }
 
@@ -57,6 +62,13 @@ impl DownloadOptions {
     /// Sets an explicit download ID.
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Sets a per-download bandwidth limit in bytes per second.
+    /// `None` and `Some(0)` both mean unlimited.
+    pub fn with_rate_limit(mut self, bytes_per_sec: Option<u64>) -> Self {
+        self.rate_limit = bytes_per_sec;
         self
     }
 
@@ -125,6 +137,7 @@ mod tests {
             RetryScheme::default().max_attempts
         );
         assert!(opts.id.is_none());
+        assert_eq!(opts.rate_limit, None);
     }
 
     #[test]

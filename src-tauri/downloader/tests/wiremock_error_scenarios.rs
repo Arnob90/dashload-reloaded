@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use wiremock::MockServer;
 
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
@@ -17,7 +18,11 @@ use wiremock_helpers::*;
 async fn test_server_returns_404() {
     let mock_server = setup_error_mock_server(404).await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_404");
 
     let id = manager
@@ -47,7 +52,11 @@ async fn test_server_returns_404() {
 async fn test_server_returns_500() {
     let mock_server = setup_error_mock_server(500).await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_500");
 
     let id = manager
@@ -84,7 +93,11 @@ async fn test_network_timeout() {
         .timeout(Duration::from_millis(200))
         .build()
         .unwrap();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_timeout");
 
     // Port 1 is not listening on localhost -> connect refusal -> NetworkError.
@@ -119,7 +132,11 @@ async fn test_disk_write_error() {
 
     let mock_server = setup_segmented_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
 
     let result = manager
         .add_download(
@@ -162,7 +179,11 @@ async fn test_range_not_satisfiable() {
         .await;
 
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_416");
 
     let id = manager
@@ -233,7 +254,11 @@ async fn test_connection_reset() {
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_reset");
 
     let id = manager
@@ -251,7 +276,6 @@ async fn test_connection_reset() {
     let start = std::time::Instant::now();
     let mut final_status = None;
 
-    let mut i = 0;
     while start.elapsed() < Duration::from_secs(5) {
         let status = manager.get_item_status(&id).unwrap();
         if matches!(status.state, DownloadState::Failed(_)) {
@@ -259,7 +283,6 @@ async fn test_connection_reset() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
-        i += 1;
     }
 
     let final_status = final_status.expect("Download should have failed");

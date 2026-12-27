@@ -135,8 +135,8 @@ impl DownloadManager {
         client: reqwest::Client,
         poll_every_ms: u64,
         datas: HashMap<String, DownloadData>,
+        global_rate_limiter: BandwidthLimiter,
     ) -> Result<DownloadManager, ManagerError> {
-        let global_rate_limiter = BandwidthLimiter::unlimited();
         let manager =
             DownloadManager::new(client.clone(), poll_every_ms, global_rate_limiter.clone());
         for (id, mut data) in datas.into_iter() {
@@ -232,13 +232,14 @@ impl DownloadManager {
             request_headers,
             retry_scheme,
             id,
+            rate_limit,
         } = opts;
         let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
         println!(
             "Adding download: {} -> {:?} ({} segments)",
             url, filepath, number_of_segments
         );
-        let data = self
+        let mut data = self
             .get_download_data(
                 url,
                 filepath,
@@ -248,6 +249,7 @@ impl DownloadManager {
                 retry_scheme,
             )
             .await?;
+        data.rate_limit = rate_limit;
         // 2. Construct the DownloadItem
         let item = DownloadItem::create_from_data(
             self.client.clone(),

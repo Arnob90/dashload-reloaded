@@ -13,6 +13,7 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{method, path},
 };
+#[path = "support/wiremock_helpers.rs"]
 mod wiremock_helpers;
 use wiremock_helpers::*;
 
@@ -111,7 +112,11 @@ async fn test_pause_resume_single_cycle() {
     info!("Starting test_pause_resume_single_cycle");
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_pause_resume");
 
     let id = manager
@@ -172,7 +177,11 @@ async fn test_pause_resume_single_cycle() {
 async fn test_pause_resume_multiple_cycles() {
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_multi_pause");
 
     let id = manager
@@ -238,7 +247,11 @@ async fn test_pause_resume_multiple_cycles() {
 async fn test_stop_deletes_file() {
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_stop");
 
     let id = manager
@@ -287,7 +300,11 @@ async fn test_stop_deletes_file() {
 async fn test_reconstruct_resume() {
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_reconstruct");
 
     let id = manager
@@ -314,9 +331,14 @@ async fn test_reconstruct_resume() {
     let downloaded_before = manager.get_item_status(&id).unwrap().downloaded;
 
     // Create new manager and reconstruct
-    let new_manager = DownloadManager::reconstruct(client.clone(), 100, snapshot)
-        .await
-        .expect("Failed to reconstruct");
+    let new_manager = DownloadManager::reconstruct(
+        client.clone(),
+        100,
+        snapshot,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    )
+    .await
+    .expect("Failed to reconstruct");
 
     // Find the download ID in the new manager (should be same ID)
     let items = new_manager.get_all_items();
@@ -370,7 +392,11 @@ async fn test_reconstruct_resume() {
 async fn stop_after_reconstruct_completes() {
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client.clone(), 100);
+    let manager = DownloadManager::new(
+        client.clone(),
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_reconstruct_stop");
 
     let id = manager
@@ -401,9 +427,14 @@ async fn stop_after_reconstruct_completes() {
     manager.pause(&id).expect("Failed to pause");
     wait_for_state(&manager, &id, DownloadState::Paused, 10_000).await;
 
-    let new_manager = DownloadManager::reconstruct(client, 100, snapshot)
-        .await
-        .expect("Failed to reconstruct");
+    let new_manager = DownloadManager::reconstruct(
+        client,
+        100,
+        snapshot,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    )
+    .await
+    .expect("Failed to reconstruct");
     let new_id = new_manager
         .get_all_items()
         .keys()
@@ -436,7 +467,10 @@ async fn stop_after_reconstruct_completes() {
         new_manager.get_item_status(&new_id).unwrap().state,
         DownloadState::Stopped
     ));
-    assert!(!path.exists(), "stopped reconstructed download should be removed");
+    assert!(
+        !path.exists(),
+        "stopped reconstructed download should be removed"
+    );
     assert!(
         !new_manager.runner_handles.contains_key(&new_id),
         "runner handle should be removed after stop"
@@ -455,7 +489,11 @@ async fn stop_after_reconstruct_completes() {
 async fn test_stop_paused_download_transitions_to_stopped() {
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_stop_paused");
 
     let id = manager
@@ -472,7 +510,7 @@ async fn test_stop_paused_download_transitions_to_stopped() {
     // Let it run briefly, then pause.
     tokio::time::sleep(Duration::from_millis(200)).await;
     manager.pause(&id).expect("Failed to pause");
-    let paused = wait_for_state(&manager, &id, DownloadState::Paused, 10_000).await;
+    wait_for_state(&manager, &id, DownloadState::Paused, 10_000).await;
 
     // Capture per-segment progress before stopping so we can assert it is
     // preserved (not inflated by broadcasting the aggregate into every
@@ -488,7 +526,10 @@ async fn test_stop_paused_download_transitions_to_stopped() {
 
     // Stop the paused download. Before the fix, this was a no-op and the
     // download stayed Paused forever.
-    manager.stop(&id).await.expect("Failed to stop paused download");
+    manager
+        .stop(&id)
+        .await
+        .expect("Failed to stop paused download");
 
     let status = manager.get_item_status(&id).unwrap();
     assert!(
@@ -530,7 +571,11 @@ async fn test_stop_paused_download_transitions_to_stopped() {
 async fn test_delete_download_stops_and_removes_item() {
     let mock_server = setup_pause_resume_mock_server().await;
     let client = reqwest::Client::new();
-    let manager = DownloadManager::new(client, 100);
+    let manager = DownloadManager::new(
+        client,
+        100,
+        dashload_downloader::rate_limiter::BandwidthLimiter::unlimited(),
+    );
     let path = temp_filepath("wiremock_delete_test");
 
     let id = manager

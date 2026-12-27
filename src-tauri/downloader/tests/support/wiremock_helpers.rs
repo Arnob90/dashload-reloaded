@@ -1,4 +1,5 @@
 //! Shared utilities for wiremock-based integration tests.
+#![allow(dead_code)] // Each integration test binary uses only a subset of these shared helpers.
 
 use dashload_downloader::{
     download_manager::DownloadManager,
