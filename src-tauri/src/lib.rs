@@ -1,7 +1,7 @@
 use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder},
     Manager,
 };
 mod commands;
@@ -11,6 +11,7 @@ use commands::*;
 use downloader::download_data_factory::DownloadDataFactory;
 use downloader::download_manager::DownloadManager;
 mod api_error;
+use downloader::rate_limiter::BandwidthLimiter;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -18,33 +19,6 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let app_handle = app.handle().clone();
-
-            // Run async reconstruction synchronously during app initialization
-            let download_manager = tauri::async_runtime::block_on(async move {
-                let client = reqwest::Client::new();
-                let poll_every_ms = 300;
-
-                // 1. Try to resolve session path (%APPDATA%/bundle_id/downloads.json)
-                if let Ok(session_path) = get_session_file_path(&app_handle) {
-                    if session_path.exists() {
-                        // 2. Try to deserialize datas using DownloadDataFactory
-                        if let Ok(datas) =
-                            DownloadDataFactory::deserialize_datas(&session_path).await
-                        {
-                            // 3. Reconstruct DownloadManager with saved session
-                            if let Ok(reconstructed_manager) =
-                                DownloadManager::reconstruct(client.clone(), poll_every_ms, datas)
-                                    .await
-                            {
-                                return reconstructed_manager;
-                            }
-                        }
-                    }
-                }
-
-                // Fallback: If no session file exists or parsing failed, create a fresh manager
-                DownloadManager::new(client, poll_every_ms)
-            });
             let cfg: crate::config_file::Config = match confy::load("dashload", None) {
                 Ok(config) => config,
                 Err(err) => {
@@ -68,7 +42,39 @@ pub fn run() {
                     crate::config_file::Config::default()
                 }
             };
-            let (config_tx, config_rx) = tokio::sync::watch::channel(cfg);
+            let (config_tx, config_rx) = tokio::sync::watch::channel(cfg.clone());
+            // Run async reconstruction synchronously during app initialization
+            let download_manager = tauri::async_runtime::block_on(async move {
+                let client = reqwest::Client::new();
+                // 1. Try to resolve session path (%APPDATA%/bundle_id/downloads.json)
+                if let Ok(session_path) = get_session_file_path(&app_handle) {
+                    if session_path.exists() {
+                        // 2. Try to deserialize datas using DownloadDataFactory
+                        if let Ok(datas) =
+                            DownloadDataFactory::deserialize_datas(&session_path).await
+                        {
+                            // 3. Reconstruct DownloadManager with saved session
+                            if let Ok(reconstructed_manager) = DownloadManager::reconstruct(
+                                client.clone(),
+                                cfg.polling_rate_ms,
+                                datas,
+                                BandwidthLimiter::new(cfg.global_rate_limit),
+                            )
+                            .await
+                            {
+                                return reconstructed_manager;
+                            }
+                        }
+                    }
+                }
+
+                // Fallback: If no session file exists or parsing failed, create a fresh manager
+                DownloadManager::new(
+                    client,
+                    cfg.polling_rate_ms,
+                    BandwidthLimiter::new(cfg.global_rate_limit),
+                )
+            });
             let handle_clone = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 events::start_server(handle_clone).await;
@@ -118,7 +124,8 @@ pub fn run() {
                     tauri::tray::TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
-                        .. } => {
+                        ..
+                    } => {
                         if let Some(window) = t.app_handle().get_webview_window("main") {
                             let _ = window.show();
                             let _ = window.unminimize();

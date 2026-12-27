@@ -45,8 +45,17 @@ async fn set_config_file(
     // Broadcast the new config to any watchers and update polling interval.
     let _ = state.config.send(config.clone());
     // Hot-swap the DownloadManager polling interval when config changes.
-    let _ = state.download_manager.set_poll_every(config.polling_rate_ms);
+    let _ = state
+        .download_manager
+        .set_poll_every(config.polling_rate_ms);
+    let _ = state
+        .download_manager
+        .set_global_rate_limit(config.global_rate_limit);
     Ok(())
+}
+#[tauri::command]
+fn get_global_rate_limit(state: State<'_, AppState>) -> Option<u64> {
+    state.download_manager.global_rate_limiter.get_limit()
 }
 
 #[tauri::command]
@@ -165,7 +174,10 @@ async fn verify_download(
     state: State<'_, AppState>,
     request: VerifyDownloadRequest,
 ) -> Result<(), ApiError<ManagerError>> {
-    state.download_manager.verify_download(&request.id, request.verifier).await?;
+    state
+        .download_manager
+        .verify_download(&request.id, request.verifier)
+        .await?;
     Ok(())
 }
 
@@ -185,6 +197,7 @@ pub fn get_handlers() -> impl Fn(Invoke<tauri::Wry>) -> bool {
         get_config_file,
         set_config_file,
         stop_download,
-        verify_download
+        verify_download,
+        get_global_rate_limit
     ]
 }

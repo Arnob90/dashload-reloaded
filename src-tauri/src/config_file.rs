@@ -2,7 +2,6 @@ use downloader::request_headers::RequestHeaders;
 use downloader::retry_scheme::RetryScheme;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::time::Duration;
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Config {
     pub auto_add_download: bool,
@@ -16,6 +15,8 @@ pub struct Config {
     #[serde(default)]
     pub request_headers: RequestHeaders,
     pub polling_rate_ms: u64,
+    #[serde(default)]
+    pub global_rate_limit: Option<u64>,
 }
 
 impl Default for Config {
@@ -27,6 +28,7 @@ impl Default for Config {
             retry_scheme: RetryScheme::default(),
             request_headers: RequestHeaders::default(),
             polling_rate_ms: 300,
+            global_rate_limit: None,
         }
     }
 }
