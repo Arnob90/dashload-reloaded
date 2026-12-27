@@ -17,6 +17,7 @@ import {
     deleteDownload,
     stopDownload,
     setConfigFile,
+    setPerDownloadRateLimit,
 } from "./apiCommunicate.ts";
 import type { DownloadStatusMap, DownloadInfo, DownloadDataMap, RequestHeaders, DownloadOptions, Config } from "./typesOfBackend";
 
@@ -221,6 +222,19 @@ export function useSetConfig() {
         onSuccess: () => {
             queryClient.invalidateQueries({ queryKey: configQueryKey });
             queryClient.invalidateQueries({ queryKey: downloadKeys.all });
+        },
+    });
+}
+
+/** Updates one download's byte-per-second limit and refreshes its data. */
+export function useSetPerDownloadRateLimit() {
+    const queryClient = useQueryClient();
+
+    return useMutation({
+        mutationFn: ({ id, limit }: { id: string; limit: number | null }) =>
+            setPerDownloadRateLimit(id, limit),
+        onSuccess: () => {
+            queryClient.invalidateQueries({ queryKey: downloadKeys.data() });
         },
     });
 }

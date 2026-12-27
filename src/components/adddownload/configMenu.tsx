@@ -193,6 +193,28 @@ export function ConfigMenu({ opened, onClose }: ConfigMenuProps) {
                                             }
                                         />
                                     </Group>
+
+                                    <NumberInput
+                                        label="Global Download Speed Limit"
+                                        description="Shared across all downloads, in MiB/s. Leave blank for unlimited."
+                                        placeholder="Unlimited"
+                                        min={0.01}
+                                        decimalScale={2}
+                                        value={draft.global_rate_limit == null ? "" : draft.global_rate_limit / (1024 * 1024)}
+                                        onChange={(value) => {
+                                            if (value === "" || (typeof value === "string" && value.trim() === "")) {
+                                                setDraft({ ...draft, global_rate_limit: null });
+                                                return;
+                                            }
+                                            const mibPerSecond = Number(value);
+                                            if (Number.isFinite(mibPerSecond) && mibPerSecond > 0) {
+                                                setDraft({
+                                                    ...draft,
+                                                    global_rate_limit: Math.max(1, Math.round(mibPerSecond * 1024 * 1024)),
+                                                });
+                                            }
+                                        }}
+                                    />
                                 </Flex>
                             </Tabs.Panel>
 
